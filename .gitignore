@@ -1,0 +1,25 @@
+# Environment & secrets
+.env
+config/*.json
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+*.egg-info/
+rs/
+
+# Database
+data/*.db
+
+# VS Code
+.vscode/
+
+# Docker
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
