@@ -1,0 +1,620 @@
+"""
+parsers/pingo_doce_parser.py
+-----------------------------
+Parses receipt text from Pingo Doce supermarkets.
+
+PINGO DOCE RECEIPT FORMAT (documented from real OCR samples):
+
+  SECTION BOUNDARIES:
+    START: the line containing "Artigos" (case-insensitive).
+           We then scan forward to the first real item line (VAT-prefix line)
+           to gracefully skip the category header that immediately follows.
+    END:   the first line containing "Resumo" (case-insensitive).
+
+  VAT PREFIX:
+    Every item line starts with a single uppercase letter VAT code:
+      E  → "Isento" (VAT exempt, e.g. bread, fresh fruit)
+      C  → standard VAT rate
+    The code is always followed by at least one space.
+    OCR sometimes produces "C." instead of "C" — the trailing period is
+    treated as noise and stripped along with the prefix.
+
+  CATEGORY HEADERS:
+    All-uppercase lines with no VAT prefix (e.g. "MERCEARIA + PET FOOD",
+    "TALHO", "PADARIA/PASTELARIA"). Skipping non-prefixed lines handles all
+    category headers, Poupança lines, discount value lines, and blank lines
+    in one unified rule.
+
+  ITEM FORMATS:
+    Unlike Continente (where names and qty/price are always on separate
+    lines), Pingo Doce can pack all information onto a single line.
+    Four formats are observed:
+
+    Format A — inline price only (most items):
+        "E MOUSSE CHOC.PD 150G 1.29"
+        → name (+ optional weight/NxWG/NU tokens) followed by the total price
+
+    Format B — inline qty+price block (all three fields on one line):
+        "C FRANGO PEITO ATP PD 0,746 X 6,59 4,92"  ← decimal weight × €/kg
+        "C OVO M/L AR LIV PD 6U 3 X 2,09 6,27"    ← integer qty + NU multiplier
+
+    Format C — price on the next line (OCR split across lines):
+        "E CAPS BUONDI DESC.10U"   →  name with NU token
+        "4,69"                     →  price on next line
+
+    Format D — qty+price block on the next line (1 or 2 lines):
+        "C MANGA MATURADA"  →  name only
+        "1,005 X 2,99"      →  short qty line (decimal weight × €/kg)
+        "3,00"              →  total on a third line
+
+        "E SACO DE PAPEL O MEU"  →  name only
+        "2 X 0,15 0,30"          →  full qty line (integer qty × unit price)
+
+  SPECIAL TOKENS WITHIN NAMES:
+    NxWG  — "4X170G" (or with *): N units, each weighing W grams.
+             Emits N rows; strips token from raw_name.
+             Note: the token can be glued to a brand suffix — "4X170GPD" —
+             so the trailing word-boundary check is intentionally omitted
+             from the NxWG regex in this parser.
+    NU    — "10U", "6U": N units per pack (no weight given per unit).
+             Emits N rows; strips token from raw_name.
+             Combines with an integer qty line: "6U 3 X 2,09" → 3×6 = 18 rows.
+    WEIGHT — "400G", "PD170G", "400 G" standalone weight token (not part of
+              NxWG). Extracts weight, strips from name, computes price_unit.
+
+  PRICE FORMAT:
+    Both comma ("1,29") and period ("1.29") decimal separators appear.
+    Google Vision OCR sometimes misreads a comma as a period.
+
+  DISCOUNTS:
+    "Poupança Imediata (0,20)" or "Poupança Imediata" / "(0.20)" on next line.
+    Both have no VAT prefix → automatically skipped by the prefix rule.
+    Business decision: we track retail (pre-discount) prices.
+
+DATE FORMAT:
+    The receipt date appears on the line that contains the receipt timestamp:
+        "C. Social: 33.808.115 EUR / Registo Produtor: 28/03/2026 20:12"
+    We scan all lines for the first DD/MM/YYYY match (same approach as Continente).
+"""
+
+import re
+import logging
+from datetime import date, datetime
+from typing import Optional
+
+from parsers.base_parser import BaseParser
+from models.schemas import ParsedItem
+
+logger = logging.getLogger(__name__)
+
+
+class PingoDoceParser(BaseParser):
+    """
+    Parses OCR text from a Pingo Doce supermarket receipt.
+
+    Inherits shared utilities (price normalisation, weight extraction,
+    name cleaning, round_half_up, compute_price_unit) from BaseParser.
+    Only Pingo Doce-specific logic lives here.
+    """
+
+    store = "pingo_doce"
+
+    # ------------------------------------------------------------------
+    # Regex constants — compiled once at class level for performance.
+    # ------------------------------------------------------------------
+
+    # Matches the VAT prefix that Pingo Doce prepends to every item line.
+    # The code is a single uppercase letter (E or C).
+    # The optional "\." handles "C." OCR noise (period after the code).
+    _RE_VAT_PREFIX = re.compile(r"^[EC]\.?\s+")
+
+    # Matches a full qty+price block, anchored to the END of a string ($).
+    # Used as .search() to find an inline qty block at the end of a name line,
+    # and as .match() (Python auto-anchors to start) for standalone next lines.
+    # Named groups:
+    #   qty_or_weight : number before X (comma → decimal weight, no comma → integer)
+    #   unit_price    : price per unit or price per kg
+    #   total_price   : total charged for this line
+    _RE_QTY_LINE_FULL = re.compile(
+        r"(?P<qty_or_weight>[\d,\.]+)\s+[Xx]\s+(?P<unit_price>[\d,]+)\s+(?P<total_price>[\d,]+)$"
+    )
+
+    # Matches a short qty line with no total (total is on the following line).
+    # Only used as .match() on a standalone next line (not as inline search).
+    _RE_QTY_LINE_SHORT = re.compile(
+        r"^(?P<qty_or_weight>[\d,\.]+)\s+[Xx]\s+(?P<unit_price>[\d,]+)$"
+    )
+
+    # Matches a standalone price line (a line that contains only a price).
+    # Accepts both "," and "." as decimal separators (OCR misread tolerance).
+    _RE_PRICE_ONLY = re.compile(r"^\d+[,\.]\d+$")
+
+    # NxWG — Pingo Doce-specific version WITHOUT a trailing word-boundary \b.
+    # WHY: In Pingo Doce, brand suffixes are sometimes glued to weight tokens
+    # with no space: "4X170GPD" where "PD" = Pingo Doce brand label.
+    # The trailing \b would prevent matching "4X170G" when "PD" immediately
+    # follows. Removing it lets the substitution strip just the qty+weight token
+    # and leave "PD" in place — producing the correct raw_name "IG 00% MO&B PD".
+    #
+    # WHY (?<!\d) instead of the leading \b used in Continente:
+    #   In Pingo Doce, the NxWG token is sometimes directly preceded by a
+    #   letter with no space: "CU4X170G" ("CU" = brand abbreviation glued to "4X170G").
+    #   \b requires a boundary between a \w (word char) and a non-\w. But both
+    #   "U" (letter) and "4" (digit) are \w, so there is NO \b between them —
+    #   the regex would silently fail to match. (?<!\d) only requires that the
+    #   character BEFORE the token is not a digit, which is satisfied by a letter.
+    #
+    # Separators accepted: X (uppercase), x (lowercase), * (OCR for ×).
+    _RE_NxWG_IN_NAME = re.compile(
+        r"(?<!\d)(\d+)\s*[Xx\*]\s*(\d[\d,\.]*)\s*(KG|GRS?|G|ML|L)",
+        re.IGNORECASE,
+    )
+
+    # NU — "10U", "6U": N individual units per pack, embedded in the product name.
+    # WHY needed: a "10-pack of capsules" is sold as one line on the receipt but
+    # represents 10 individual purchase units for per-unit price analysis.
+    # Combined with an integer qty line ("6U 3 X 2,09") → total = 3×6 = 18 rows.
+    _RE_NU_IN_NAME = re.compile(r"\b(\d+)U\b", re.IGNORECASE)
+
+    # Date pattern: DD/MM/YYYY anywhere on a line.
+    _RE_DATE = re.compile(r"\b(\d{2}/\d{2}/\d{4})\b")
+
+    # ------------------------------------------------------------------
+    # Public interface (required by BaseParser ABC)
+    # ------------------------------------------------------------------
+
+    def parse_date(self) -> date:
+        """
+        Extract the purchase date from the Pingo Doce receipt text.
+
+        The date appears embedded in the store header:
+            "C. Social: 33.808.115 EUR / Registo Produtor: 28/03/2026 20:12"
+        We scan all lines for the first DD/MM/YYYY occurrence because the
+        exact line may shift between receipt layouts.
+
+        Returns:
+            A datetime.date object representing the purchase date.
+
+        Raises:
+            ValueError: If no DD/MM/YYYY pattern is found anywhere in the text.
+        """
+        for line in self.lines:
+            m = self._RE_DATE.search(line)
+            if m:
+                return datetime.strptime(m.group(1), "%d/%m/%Y").date()
+
+        raise ValueError(
+            f"[{self.store}] No date found in receipt text. "
+            "Expected a DD/MM/YYYY pattern on the store header line."
+        )
+
+    def parse_items(self) -> list[ParsedItem]:
+        """
+        Parse all purchased items from the Pingo Doce receipt.
+
+        ALGORITHM:
+            1. Locate the items section (Artigos → Resumo) via _find_items_section().
+            2. Iterate lines with an explicit index (i) to support multi-line look-ahead.
+            3. For each line:
+               a. Skip lines with no VAT prefix (category headers, discounts, blanks).
+               b. Strip the VAT prefix to get the raw item content.
+               c. Classify the line into one of three resolution paths:
+
+               PATH 1 — Inline qty+price block:
+                   The line ends with a "qty X unit total" block (detected via
+                   _RE_QTY_LINE_FULL.search). Everything before the block is the name.
+                   Example: "FRANGO PEITO ATP PD 0,746 X 6,59 4,92"
+
+               PATH 2 — Inline price only (trailing price token):
+                   The last token has a decimal separator → treat as total price.
+                   The remaining tokens form the name (may contain NxWG or NU).
+                   Example: "MOUSSE CHOC.PD 150G 1.29"
+
+               PATH 3 — No inline price → peek at next 1 or 2 lines:
+                   Peek at line i+1:
+                     • Full qty match  → consume 2 lines (name + qty/price)
+                     • Short qty match + price on i+2 → consume 3 lines
+                     • Price-only match → consume 2 lines (name + price)
+                     • Otherwise → log warning, skip 1 line
+                   Example: "MANGA MATURADA" / "1,005 X 2,99" / "3,00"
+
+        Returns:
+            List of ParsedItem objects, one per individual unit purchased.
+            Empty list if the items section cannot be located.
+        """
+        start, end = self._find_items_section()
+        if start is None:
+            logger.warning("[%s] Could not find items section in receipt text.", self.store)
+            return []
+
+        items: list[ParsedItem] = []
+        section_lines = self.lines[start:end]
+        n = len(section_lines)
+        i = 0
+
+        while i < n:
+            line = section_lines[i].strip()
+
+            # --- Skip non-item lines (no VAT prefix) ---
+            # This single rule eliminates: category headers (ALL-CAPS, no prefix),
+            # Poupança Imediata lines (mixed-case, no prefix), discount value lines
+            # like "(1,50)" (no prefix), and blank lines.
+            stripped = self._RE_VAT_PREFIX.sub("", line).strip()
+            if stripped == line:
+                i += 1
+                continue
+
+            name_raw = stripped
+
+            # -------------------------------------------------------
+            # PATH 1: Inline qty+price block at the end of the line.
+            # -------------------------------------------------------
+            inline_match = self._RE_QTY_LINE_FULL.search(name_raw)
+            if inline_match:
+                # Everything before the matched qty block is the product name.
+                name_part = name_raw[: inline_match.start()].strip()
+                parsed = self._parse_with_qty_match(name_part, inline_match, total_override=None)
+                if parsed:
+                    items.extend(parsed)
+                i += 1
+                continue
+
+            # -------------------------------------------------------
+            # PATH 2: Trailing price token on the same line.
+            # -------------------------------------------------------
+            # A valid price MUST contain a decimal separator (comma or period).
+            # Pure integers (e.g. "750" in "MANDARIN TANG 750") are NOT prices.
+            tokens = name_raw.split()
+            last_token = tokens[-1] if tokens else ""
+            has_decimal = bool(self._RE_PRICE_ONLY.fullmatch(last_token))
+            total_price = self.normalise_price(last_token) if has_decimal else None
+
+            if total_price is not None:
+                name_part = " ".join(tokens[:-1])
+                parsed = self._parse_name_with_price(name_part, total_price)
+                if parsed:
+                    items.extend(parsed)
+                i += 1
+                continue
+
+            # -------------------------------------------------------
+            # PATH 3: No inline price — peek at the next 1 or 2 lines.
+            # -------------------------------------------------------
+            next_line = section_lines[i + 1].strip() if (i + 1) < n else ""
+            after_next = section_lines[i + 2].strip() if (i + 2) < n else ""
+
+            full_match = self._RE_QTY_LINE_FULL.match(next_line)
+            short_match = self._RE_QTY_LINE_SHORT.match(next_line)
+
+            if full_match:
+                # e.g. "SACO DE PAPEL O MEU" / "2 X 0,15 0,30"
+                parsed = self._parse_with_qty_match(name_raw, full_match, total_override=None)
+                if parsed:
+                    items.extend(parsed)
+                i += 2
+
+            elif short_match and self._RE_PRICE_ONLY.match(after_next):
+                # e.g. "MANGA MATURADA" / "1,005 X 2,99" / "3,00"
+                parsed = self._parse_with_qty_match(name_raw, short_match, total_override=after_next)
+                if parsed:
+                    items.extend(parsed)
+                i += 3
+
+            elif self._RE_PRICE_ONLY.match(next_line):
+                # e.g. "CAPS BUONDI DESC.10U" / "4,69"
+                price = self.normalise_price(next_line)
+                if price is not None:
+                    parsed = self._parse_name_with_price(name_raw, price)
+                    if parsed:
+                        items.extend(parsed)
+                i += 2
+
+            else:
+                self.log_parse_warning(name_raw, "no price or qty pattern found")
+                i += 1
+
+        return items
+
+    # ------------------------------------------------------------------
+    # Private helpers — Pingo Doce-specific
+    # ------------------------------------------------------------------
+
+    def _find_items_section(self) -> tuple[Optional[int], Optional[int]]:
+        """
+        Identify the start and end indices (into self.lines) of the items section.
+
+        START ANCHOR: the line containing "Artigos" (case-insensitive).
+            We then scan forward to find the first VAT-prefix line, which is the
+            true start of item data. This skips any category header that appears
+            between "Artigos" and the first item (e.g. "MERCEARIA + PET FOOD").
+
+        END ANCHOR: the first line containing "Resumo" (case-insensitive).
+            This summary line reliably follows the last item on all Pingo Doce
+            receipts observed so far.
+
+        Returns:
+            (start_index, end_index) as indices into self.lines, or
+            (None, None) if either anchor is not found.
+        """
+        start = None
+        end = None
+
+        for idx, line in enumerate(self.lines):
+            upper = line.strip().upper()
+            if start is None and "ARTIGOS" in upper:
+                # Scan forward from here to the first real item line.
+                for look in range(idx + 1, len(self.lines)):
+                    if self._RE_VAT_PREFIX.match(self.lines[look].strip()):
+                        start = look
+                        break
+            if start is not None and "RESUMO" in upper:
+                end = idx
+                break
+
+        if start is None or end is None:
+            return None, None
+
+        return start, end
+
+    def _parse_with_qty_match(
+        self,
+        name_raw: str,
+        qty_match: re.Match,
+        total_override: Optional[str],
+    ) -> Optional[list[ParsedItem]]:
+        """
+        Build ParsedItem(s) from an item name and an associated qty+price match.
+
+        Handles two sub-patterns:
+
+        Pattern A — Decimal weight × €/kg (weight in kg before X):
+            name: "FRANGO PEITO ATP PD"
+            qty:  "0,746 X 6,59 4,92"
+            → 1 row, weight=0.746 kg, total=4.92, price_unit computed from total/weight.
+
+        Pattern B — Integer quantity × unit price:
+            name: "SACO DE PAPEL O MEU"
+            qty:  "2 X 0,15 0,30"
+            → 2 rows, price=0.15 each, no weight.
+
+            With NU multiplier in name (e.g. "OVO M/L AR LIV PD 6U"):
+            qty:  "3 X 2,09 6,27"
+            → 3 packs × 6 units = 18 rows, price = round(2.09/6, 4) each.
+
+        DISTINGUISHING A FROM B:
+            A comma in qty_or_weight signals a Portuguese decimal → weight (A).
+            No comma → plain integer → quantity count (B).
+
+        CAVEAT on Pattern B + NU:
+            We use per_unit = unit_price / units_per_pack (exact Decimal
+            arithmetic via round_half_up). The resulting per-unit price is
+            stored at 4 decimal places to preserve precision.
+
+        Args:
+            name_raw:       Name string after VAT prefix stripped.
+            qty_match:      re.Match from _RE_QTY_LINE_FULL or _RE_QTY_LINE_SHORT.
+            total_override: Raw total string (for short-form qty lines where the
+                            total is on a separate next line). None = read from match.
+
+        Returns:
+            List of ParsedItem objects, or None on parse failure.
+        """
+        qty_or_weight_str = qty_match.group("qty_or_weight")
+        unit_price_str = qty_match.group("unit_price")
+
+        # Resolve total: either from the match's own group or the override.
+        if total_override is not None:
+            total_price_str = total_override
+        else:
+            try:
+                total_price_str = qty_match.group("total_price")
+            except IndexError:
+                self.log_parse_warning(qty_match.group(0), "no total_price in match and no override")
+                return None
+
+        unit_price = self.normalise_price(unit_price_str)
+        total_price = self.normalise_price(total_price_str)
+
+        if unit_price is None or total_price is None:
+            self.log_parse_warning(qty_match.group(0), "could not parse prices from qty line")
+            return None
+
+        is_weight_pattern = "," in qty_or_weight_str
+
+        if is_weight_pattern:
+            # Pattern A: decimal weight in kg × €/kg rate.
+            weight = self.normalise_price(qty_or_weight_str)  # comma→dot, then float
+            clean_name = self.clean_product_name(name_raw)
+
+            # Always compute price_unit from total/weight using exact Decimal arithmetic.
+            # The receipt's stated rate (unit_price) is used only as a sanity check.
+            price_unit: Optional[float] = None
+            if weight:
+                price_unit = self.compute_price_unit(total_price, weight)
+
+                # If computed rate deviates >10% from stated rate, flag a possible OCR error.
+                if abs(price_unit - unit_price) / unit_price > 0.10:
+                    self.log_parse_warning(
+                        qty_match.group(0),
+                        f"computed price_unit {price_unit} differs >10% from "
+                        f"receipt's stated rate {unit_price} — possible OCR error",
+                    )
+
+            return [
+                ParsedItem(
+                    raw_name=clean_name,
+                    total_price=total_price,
+                    weight=weight,
+                    price_unit=price_unit,
+                )
+            ]
+
+        else:
+            # Pattern B: integer quantity (possibly multiplied by NU units-per-pack).
+            try:
+                qty_packs = int(qty_or_weight_str)
+            except ValueError:
+                self.log_parse_warning(
+                    qty_match.group(0),
+                    f"expected integer quantity, got '{qty_or_weight_str}'",
+                )
+                return None
+
+            # Detect NU token in the name (e.g. "6U" → 6 units per pack).
+            # If present: total rows = qty_packs × units_per_pack.
+            # Per-unit price = unit_price (= price per pack) / units_per_pack.
+            nu_match = self._RE_NU_IN_NAME.search(name_raw)
+            units_per_pack = int(nu_match.group(1)) if nu_match else 1
+            total_rows = qty_packs * units_per_pack
+
+            # Strip NU from name (if present), then extract weight and clean.
+            name_after_nu = self._RE_NU_IN_NAME.sub("", name_raw) if nu_match else name_raw
+            weight = self.extract_weight_from_name(name_after_nu)
+            name_stripped = self._strip_weight_from_name(name_after_nu)
+            clean_name = self.clean_product_name(name_stripped)
+
+            # Per-unit price: price_per_pack / units_per_pack (half-up, 4 dp).
+            per_unit_price = self.round_half_up(unit_price / units_per_pack, decimals=4)
+
+            price_unit: Optional[float] = None
+            if weight:
+                price_unit = self.compute_price_unit(per_unit_price, weight)
+
+            return [
+                ParsedItem(
+                    raw_name=clean_name,
+                    total_price=per_unit_price,
+                    weight=weight,
+                    price_unit=price_unit,
+                )
+                for _ in range(total_rows)
+            ]
+
+    def _parse_name_with_price(
+        self, name_part: str, total_price: float
+    ) -> Optional[list[ParsedItem]]:
+        """
+        Build ParsedItem(s) from a name string and a pre-extracted total price.
+
+        This handles items where all data is on one line (Path 2) or where the
+        price was on the next line (Path 3 price-only branch).
+
+        Three sub-cases, checked in priority order:
+
+        Sub-case 1 — NxWG token in name (e.g. "IG 000% MAR CU4X170G"):
+            Emit N rows. Weight = W per unit. Per-unit price = total / N.
+            price_unit computed from per-unit price and weight.
+            Note: uses Pingo Doce's modified NxWG regex (no trailing \b) to
+            handle brand suffixes glued to the weight token ("4X170GPD").
+
+        Sub-case 2 — NU token in name (e.g. "CAPS BUONDI DESC.10U"):
+            Emit N rows. No weight. Per-unit price = total / N.
+            NU and NxWG do not co-exist in the same product name — NxWG
+            takes priority if both patterns somehow matched.
+
+        Sub-case 3 — Standalone weight or no weight:
+            Emit 1 row. Optionally compute weight from name token.
+            price_unit computed if weight is available.
+
+        Args:
+            name_part:   Product name string, possibly containing NxWG or NU.
+            total_price: Total price for the whole pack (float, already parsed).
+
+        Returns:
+            List of ParsedItem objects, or None if name_part is empty.
+        """
+        if not name_part.strip():
+            return None
+
+        # Sub-case 1: NxWG token (N units with per-unit weight).
+        nxwg_match = self._RE_NxWG_IN_NAME.search(name_part)
+        if nxwg_match:
+            quantity = int(nxwg_match.group(1))
+            weight = self.normalise_weight(nxwg_match.group(2) + nxwg_match.group(3))
+            name_stripped = self._RE_NxWG_IN_NAME.sub("", name_part)
+            clean_name = self.clean_product_name(name_stripped)
+
+            per_unit_price = self.round_half_up(total_price / quantity, decimals=4)
+
+            price_unit: Optional[float] = None
+            if weight:
+                price_unit = self.compute_price_unit(per_unit_price, weight)
+
+            return [
+                ParsedItem(
+                    raw_name=clean_name,
+                    total_price=per_unit_price,
+                    weight=weight,
+                    price_unit=price_unit,
+                )
+                for _ in range(quantity)
+            ]
+
+        # Sub-case 2: NU token (N units per pack, no individual weight).
+        nu_match = self._RE_NU_IN_NAME.search(name_part)
+        if nu_match:
+            quantity = int(nu_match.group(1))
+            name_stripped = self._RE_NU_IN_NAME.sub("", name_part)
+            clean_name = self.clean_product_name(name_stripped)
+
+            per_unit_price = self.round_half_up(total_price / quantity, decimals=4)
+
+            return [
+                ParsedItem(
+                    raw_name=clean_name,
+                    total_price=per_unit_price,
+                    weight=None,
+                    price_unit=None,
+                )
+                for _ in range(quantity)
+            ]
+
+        # Sub-case 3: Single unit (may have a weight token in the name).
+        weight = self.extract_weight_from_name(name_part)
+        name_stripped = self._strip_weight_from_name(name_part)
+        clean_name = self.clean_product_name(name_stripped)
+
+        price_unit: Optional[float] = None
+        if weight:
+            price_unit = self.compute_price_unit(total_price, weight)
+
+        return [
+            ParsedItem(
+                raw_name=clean_name,
+                total_price=total_price,
+                weight=weight,
+                price_unit=price_unit,
+            )
+        ]
+
+    def is_section_header(self, line: str) -> bool:
+        """
+        Override BaseParser.is_section_header with Pingo Doce-specific keywords.
+
+        Called at the whole-receipt level (outside the items section). The item
+        parsing loop uses the VAT prefix check instead, which is more precise.
+
+        Args:
+            line: A single line from the OCR output.
+
+        Returns:
+            True if the line should be skipped.
+        """
+        if super().is_section_header(line):
+            return True
+
+        upper = line.strip().upper()
+        header_keywords = (
+            "PINGO DOCE",
+            "NIF:",
+            "ARTIGOS",
+            "RESUMO",
+            "TOTAL",
+            "PAGAMENTOS",
+            "MULTIBANCO",
+            "REGISTO C.R.C.",
+            "C. SOCIAL",
+            "SEDE:",
+            "TEL.:",
+        )
+        return any(upper.startswith(kw) for kw in header_keywords)

@@ -1,0 +1,819 @@
+"""
+tests/test_parsers.py
+
+Unit tests for all receipt parsers and BaseParser shared utilities.
+
+─── TEST STRATEGY ────────────────────────────────────────────────────────────
+
+Store-specific parsers (ContinenteParser, PingoDoceParser) are tested
+exclusively through their two public methods — parse_date() and parse_items().
+Private helpers are not called directly; their logic is covered implicitly by
+the public API tests. This mirrors how the rest of the application uses parsers
+and avoids coupling tests to implementation details that may change.
+
+BaseParser shared utility methods (normalise_price, compute_price_unit, etc.)
+are tested directly because they are the building blocks every parser relies on.
+Testing them in isolation makes failures much easier to locate — a broken
+normalise_price would cause dozens of item tests to fail without a direct test
+pointing clearly at the root cause.
+
+─── FIXTURE STRATEGY ─────────────────────────────────────────────────────────
+
+Expected values were derived by running the real parsers against real OCR
+output and observing the actual output — NOT by manual calculation that is then
+assumed correct. This guards against a common test-writing mistake: matching a
+calculation error in both the code and the test so that a wrong answer passes.
+
+Fixture texts live in tests/fixtures/ as .txt files so that:
+  - The same text can be reused across multiple test runs without disk access
+    per test (loaded once, scope="module").
+  - Adding more real OCR samples only requires adding a .txt file, not editing
+    the test code.
+
+─── ORGANISATION ─────────────────────────────────────────────────────────────
+
+  TestBaseParserUtilities  — shared utility methods (base_parser.py)
+  TestContinenteParser     — date + all item patterns (continente_parser.py)
+  TestPingoDoceParser      — date + all item patterns (pingo_doce_parser.py)
+"""
+
+from datetime import date
+from pathlib import Path
+
+import pytest
+
+from models.schemas import ParsedItem
+from parsers.base_parser import BaseParser
+from parsers.continente_parser import ContinenteParser
+from parsers.pingo_doce_parser import PingoDoceParser
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# MINIMAL CONCRETE TEST DOUBLE FOR BaseParser
+#
+# BaseParser is abstract (ABC) and cannot be instantiated directly.
+# This subclass provides the minimum required implementations so we can
+# create instances in tests without importing any store-specific parser,
+# keeping BaseParser utility tests independent of store-specific logic.
+#
+# It lives here (not in a separate module) because it is purely a testing aid
+# with no value outside this file.
+# ─────────────────────────────────────────────────────────────────────────────
+
+class _MinimalParser(BaseParser):
+    """
+    Minimal concrete subclass of BaseParser used solely to exercise shared
+    utility methods. parse_items() and parse_date() are intentional no-ops —
+    they are never called by utility-level tests.
+    """
+
+    store = "_test"
+
+    def parse_items(self) -> list[ParsedItem]:
+        return []
+
+    def parse_date(self) -> date:
+        raise NotImplementedError("_MinimalParser.parse_date is not implemented")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# FIXTURE HELPERS
+# ─────────────────────────────────────────────────────────────────────────────
+
+_FIXTURES_DIR = Path(__file__).parent / "fixtures"
+
+
+def _read_fixture(filename: str) -> str:
+    """
+    Read a fixture file and return its text content.
+
+    Centralising the path here means that if the fixtures directory moves,
+    only this one line changes — not every test that loads a file.
+    """
+    return (_FIXTURES_DIR / filename).read_text(encoding="utf-8")
+
+
+# scope="module" — parsers and their items are created once per test module
+# and shared across all tests. Parsing is deterministic and read-only, so
+# sharing is safe and avoids redundant I/O and parse overhead per test.
+
+@pytest.fixture(scope="module")
+def continente_parser() -> ContinenteParser:
+    """ContinenteParser instance built from the real OCR fixture."""
+    return ContinenteParser(_read_fixture("continente_example.txt"))
+
+
+@pytest.fixture(scope="module")
+def continente_items(continente_parser: ContinenteParser) -> list[ParsedItem]:
+    """
+    Parsed items from the Continente fixture, computed once for the module.
+    All Continente item-level tests consume this fixture.
+    """
+    return continente_parser.parse_items()
+
+
+@pytest.fixture(scope="module")
+def pingo_doce_parser() -> PingoDoceParser:
+    """PingoDoceParser instance built from the real OCR fixture."""
+    return PingoDoceParser(_read_fixture("pingo_doce_example.txt"))
+
+
+@pytest.fixture(scope="module")
+def pingo_doce_items(pingo_doce_parser: PingoDoceParser) -> list[ParsedItem]:
+    """
+    Parsed items from the Pingo Doce fixture, computed once for the module.
+    All Pingo Doce item-level tests consume this fixture.
+    """
+    return pingo_doce_parser.parse_items()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# SHARED QUERY HELPERS
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _by_name(items: list[ParsedItem], raw_name: str) -> list[ParsedItem]:
+    """
+    Return all ParsedItems whose raw_name exactly matches the given string.
+
+    WHY not use item indices (items[0], items[3]…):
+        Index-based assertions couple tests to the parser's internal ordering.
+        If the order of items in a fixture changes, index-based tests break
+        spuriously. Filtering by raw_name keeps tests readable and resilient.
+    """
+    return [item for item in items if item.raw_name == raw_name]
+
+
+def _unique_names(items: list[ParsedItem]) -> set[str]:
+    """Return the set of distinct raw_name values in a list of ParsedItems."""
+    return {item.raw_name for item in items}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# TestBaseParserUtilities
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestBaseParserUtilities:
+    """
+    Tests for the shared utility methods defined in BaseParser.
+
+    Each test uses a _MinimalParser instance so these tests remain completely
+    independent of any store-specific implementation. If a utility test fails,
+    the root cause is in base_parser.py, not in a store parser.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _setup(self):
+        """
+        Create a fresh _MinimalParser before each test in this class.
+        The raw_text passed to __init__ is irrelevant for utility tests —
+        self.lines is never read by the methods under test here.
+        """
+        self.p = _MinimalParser("dummy text for utility tests")
+
+    # ── normalise_price ───────────────────────────────────────────────────────
+
+    def test_normalise_price_comma_decimal(self):
+        """
+        Portuguese receipts use a comma as the decimal separator (e.g. '1,89').
+        Python's float() does not accept commas, so the method must convert
+        the comma to a dot before parsing.
+        """
+        assert self.p.normalise_price("1,89") == 1.89
+
+    def test_normalise_price_period_decimal(self):
+        """
+        Google Vision OCR occasionally misreads a comma as a period.
+        Both separators must be accepted (see Pingo Doce fixture: '1.29').
+        """
+        assert self.p.normalise_price("1.89") == 1.89
+
+    def test_normalise_price_whole_euros(self):
+        """Prices like '2,00' (whole euros) must parse to an exact float."""
+        assert self.p.normalise_price("2,00") == 2.0
+
+    def test_normalise_price_invalid_returns_none(self):
+        """
+        Non-numeric input must return None rather than raise.
+        Returning None lets each caller decide whether a missing price is
+        fatal (abort the item) or skippable (warn and continue).
+        """
+        assert self.p.normalise_price("abc") is None
+
+    def test_normalise_price_empty_string_returns_none(self):
+        assert self.p.normalise_price("") is None
+
+    # ── normalise_weight ──────────────────────────────────────────────────────
+
+    def test_normalise_weight_grams(self):
+        """'400G' → 0.4 kg — the most common weight unit on Portuguese receipts."""
+        assert self.p.normalise_weight("400G") == pytest.approx(0.4)
+
+    def test_normalise_weight_kilograms(self):
+        assert self.p.normalise_weight("1KG") == pytest.approx(1.0)
+
+    def test_normalise_weight_comma_decimal_kg(self):
+        """Comma-decimal notation also appears in weight strings."""
+        assert self.p.normalise_weight("1,320KG") == pytest.approx(1.32)
+
+    def test_normalise_weight_gr_abbreviation(self):
+        """'GR' is an alternative abbreviation for grams seen on some receipts."""
+        assert self.p.normalise_weight("800 GR") == pytest.approx(0.8)
+
+    def test_normalise_weight_millilitres(self):
+        """
+        Millilitres are treated as kilograms (1 ml ≈ 1 g for water-based
+        liquids). This is a documented approximation for price_unit calculation
+        on liquid products.
+        """
+        assert self.p.normalise_weight("250ML") == pytest.approx(0.25)
+
+    def test_normalise_weight_invalid_returns_none(self):
+        assert self.p.normalise_weight("abc") is None
+
+    # ── round_half_up ─────────────────────────────────────────────────────────
+
+    def test_round_half_up_rounds_up_at_exactly_half(self):
+        """
+        The key difference from Python's built-in round():
+            round(1.445, 2) = 1.44  (banker's rounding — rounds to even)
+            round_half_up(1.445, 2) = 1.45  (conventional half-up)
+        For monetary values on receipts, half-up is the expected behaviour.
+        """
+        assert self.p.round_half_up(1.445, 2) == pytest.approx(1.45)
+
+    def test_round_half_up_rounds_down_below_half(self):
+        assert self.p.round_half_up(1.454, 2) == pytest.approx(1.45)
+
+    def test_round_half_up_rounds_up_above_half(self):
+        assert self.p.round_half_up(1.456, 2) == pytest.approx(1.46)
+
+    def test_round_half_up_four_decimal_places(self):
+        """
+        4 decimal places are used for per-unit prices when splitting a pack
+        price across N units (e.g. 1.39 / 4 = 0.3475).
+        Precision at 4dp must be preserved, not rounded away.
+        """
+        assert self.p.round_half_up(0.3475, 4) == pytest.approx(0.3475)
+
+    # ── compute_price_unit ────────────────────────────────────────────────────
+
+    def test_compute_price_unit_basic(self):
+        """0.99 / 0.4 → 2.48 using exact Decimal arithmetic."""
+        assert self.p.compute_price_unit(0.99, 0.4) == pytest.approx(2.48)
+
+    def test_compute_price_unit_avoids_float_imprecision(self):
+        """
+        WHY this test exists — demonstrating the value of Decimal:
+            0.99 / 0.4 in IEEE 754 float = 2.4749999999999996
+            → plain round(result, 2) = 2.47  (wrong)
+
+            Decimal("0.99") / Decimal("0.4") = 2.475 exactly
+            → ROUND_HALF_UP to 2dp = 2.48  (correct)
+
+        This test confirms that the Decimal approach produces the correct
+        result that plain float arithmetic would get wrong.
+        """
+        wrong_float_result = round(0.99 / 0.4, 2)    # 2.47 — the wrong answer
+        correct_result = self.p.compute_price_unit(0.99, 0.4)  # 2.48
+        assert correct_result != wrong_float_result
+        assert correct_result == pytest.approx(2.48)
+
+    def test_compute_price_unit_verified_against_fixture(self):
+        """
+        Cross-check with a real Continente fixture value:
+        PIMENTO VERDE CNT KG — total=0.94, weight=0.27 → price_unit=3.48.
+        """
+        assert self.p.compute_price_unit(0.94, 0.27) == pytest.approx(3.48)
+
+    # ── extract_weight_from_name ──────────────────────────────────────────────
+
+    def test_extract_weight_from_name_at_end(self):
+        """Typical case: weight token at the end of a product name."""
+        assert self.p.extract_weight_from_name("COGUMELOS CNT LAMINADOS 400G") == pytest.approx(0.4)
+
+    def test_extract_weight_from_name_kg(self):
+        assert self.p.extract_weight_from_name("ARROZ AGULHA 1KG") == pytest.approx(1.0)
+
+    def test_extract_weight_from_name_spaced_unit(self):
+        """'800 GR' with a space between number and unit — seen on Continente."""
+        assert self.p.extract_weight_from_name("SOPA DE AGRIAO 800 GR CZ CNT") == pytest.approx(0.8)
+
+    def test_extract_weight_from_name_no_token_returns_none(self):
+        """A name with no weight token must return None, not 0 or raise."""
+        assert self.p.extract_weight_from_name("DETERGENTE ROUPA") is None
+
+    # ── _strip_weight_from_name ───────────────────────────────────────────────
+
+    def test_strip_weight_removes_token_at_end(self):
+        assert self.p._strip_weight_from_name("CARCACA PORTUGUESA 70G") == "CARCACA PORTUGUESA"
+
+    def test_strip_weight_removes_token_mid_name(self):
+        """Token mid-name must be removed and whitespace collapsed."""
+        assert self.p._strip_weight_from_name("SOPA DE AGRIAO 800 GR CZ CNT") == "SOPA DE AGRIAO CZ CNT"
+
+    def test_strip_weight_no_token_returns_original(self):
+        assert self.p._strip_weight_from_name("MANGA") == "MANGA"
+
+    # ── clean_product_name ────────────────────────────────────────────────────
+
+    def test_clean_product_name_uppercases(self):
+        """OCR can produce mixed-case names; must be normalised to uppercase."""
+        assert self.p.clean_product_name("leite mimosa") == "LEITE MIMOSA"
+
+    def test_clean_product_name_collapses_spaces(self):
+        assert self.p.clean_product_name("LEITE   MIMOSA") == "LEITE MIMOSA"
+
+    def test_clean_product_name_strips_trailing_parenthesis(self):
+        """
+        A stray '(' at the end is an OCR artefact — a price or code printed
+        immediately after the product name is misread as part of it.
+        """
+        assert self.p.clean_product_name("SORTIDO HUNGARO 250G (") == "SORTIDO HUNGARO 250G"
+
+    def test_clean_product_name_strips_trailing_dot(self):
+        """
+        A trailing '.' is left when a NU token like '10U' is stripped from
+        a name like 'CAPS BUONDI DESC.10U' → 'CAPS BUONDI DESC.'.
+        clean_product_name must remove the trailing period.
+        Verified against the real CAPS BUONDI item in the Pingo Doce fixture.
+        """
+        assert self.p.clean_product_name("CAPS BUONDI DESC.") == "CAPS BUONDI DESC"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# TestContinenteParser
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestContinenteParser:
+    """
+    Tests for ContinenteParser using the real OCR fixture
+    (tests/fixtures/continente_example.txt).
+
+    All expected values were confirmed by running the parser against the
+    fixture and recording the actual output — not derived by hand.
+
+    Patterns covered by the fixture:
+        Pattern 3  — NxWG embedded in name with '*' separator (PIPOCAS 3*90G)
+        Single     — price on next line, weight in name (MANTG AMEND 1KG)
+        Single     — inline price, weight in name (MIST PAN 50G)
+        Single     — inline price, no weight (SNACK BAT)
+        Pattern 2  — decimal weight × €/kg, full 3-field form (PIMENTO VERDE)
+        Pattern 2  — decimal weight × €/kg, short form + total on 3rd line
+                     (CLEMENTINA)
+        Discount skipping  — POUPANCA line not in output
+        Category header skipping — 'Mercearia Salgada:' etc. not in output
+    """
+
+    # ── Date extraction ───────────────────────────────────────────────────────
+
+    def test_parse_date_returns_correct_date(self, continente_parser):
+        """
+        Date is on the invoice line:
+        'Nro:FS AAI303/101892 26/03/2026 19:39'
+        Expected: 26 March 2026.
+        """
+        assert continente_parser.parse_date() == date(2026, 3, 26)
+
+    def test_parse_date_raises_value_error_when_no_date_found(self):
+        """
+        If no DD/MM/YYYY pattern exists in the receipt text, parse_date()
+        must raise ValueError so processor.py can handle it as a named
+        failure mode rather than silently storing a wrong date.
+        """
+        parser = ContinenteParser("CONTINENTE\nSEM DATA AQUI\nTOTAL A PAGAR")
+        with pytest.raises(ValueError):
+            parser.parse_date()
+
+    # ── Item count ────────────────────────────────────────────────────────────
+
+    def test_parse_items_total_count(self, continente_items):
+        """
+        The fixture yields 8 individual units across 6 distinct products:
+            3 × PIPOCAS (NxWG: 3*90G)
+            1 × MIST PAN MONODOSE
+            1 × MANTG AMEND CRE
+            1 × SNACK BAT OND
+            1 × PIMENTO VERDE
+            1 × CLEMENTINA
+        """
+        assert len(continente_items) == 8
+
+    # ── Pattern 3: NxWG token in name with '*' separator ─────────────────────
+
+    def test_pattern3_nxwg_star_separator_emits_correct_row_count(self, continente_items):
+        """
+        '(C) PIPOCAS P/MICRO.SALG. CNT 3*90G 1,35'
+        NxWG token '3*90G' → emit 3 rows (one per individual unit).
+        '*' is a documented OCR variant of the '×' multiplication symbol.
+        """
+        rows = _by_name(continente_items, "PIPOCAS P/MICRO.SALG. CNT")
+        assert len(rows) == 3
+
+    def test_pattern3_nxwg_per_unit_price(self, continente_items):
+        """Per-unit price = total / N = 1.35 / 3 = 0.45."""
+        rows = _by_name(continente_items, "PIPOCAS P/MICRO.SALG. CNT")
+        assert all(item.total_price == pytest.approx(0.45) for item in rows)
+
+    def test_pattern3_nxwg_weight_from_token(self, continente_items):
+        """Weight from the NxWG token: 90G → 0.09 kg per unit."""
+        rows = _by_name(continente_items, "PIPOCAS P/MICRO.SALG. CNT")
+        assert all(item.weight == pytest.approx(0.09) for item in rows)
+
+    def test_pattern3_nxwg_price_unit_computed(self, continente_items):
+        """price_unit = per_unit_price / weight = 0.45 / 0.09 = 5.0."""
+        rows = _by_name(continente_items, "PIPOCAS P/MICRO.SALG. CNT")
+        assert all(item.price_unit == pytest.approx(5.0) for item in rows)
+
+    def test_pattern3_nxwg_token_stripped_from_raw_name(self, continente_items):
+        """
+        The NxWG token '3*90G' must be removed from raw_name.
+        'PIPOCAS P/MICRO.SALG. CNT 3*90G' → 'PIPOCAS P/MICRO.SALG. CNT'
+        """
+        names = _unique_names(continente_items)
+        assert "PIPOCAS P/MICRO.SALG. CNT" in names
+        assert not any("3*90G" in name for name in names)
+
+    # ── Single unit: inline price, weight extracted from name ─────────────────
+
+    def test_single_unit_inline_price_weight_extracted(self, continente_items):
+        """
+        '(C) MIST PAN MONODOSE WAYUP 50G 0,99'
+        Weight token '50G' → 0.05 kg; price_unit = 0.99 / 0.05 = 19.8.
+        """
+        rows = _by_name(continente_items, "MIST PAN MONODOSE WAYUP")
+        assert len(rows) == 1
+        assert rows[0].total_price == pytest.approx(0.99)
+        assert rows[0].weight == pytest.approx(0.05)
+        assert rows[0].price_unit == pytest.approx(19.8)
+
+    def test_single_unit_weight_token_stripped_from_raw_name(self, continente_items):
+        """'50G' must not appear in the stored raw_name."""
+        names = _unique_names(continente_items)
+        assert "MIST PAN MONODOSE WAYUP" in names
+        assert not any("50G" in name for name in names)
+
+    # ── Single unit: price on next line ───────────────────────────────────────
+
+    def test_single_unit_price_on_next_line(self, continente_items):
+        """
+        '(A) MANTG AMEND CRE WAYUP 1KG' / '4,99'
+        Price is on the following OCR line; weight '1KG' in the name.
+        price_unit = 4.99 / 1.0 = 4.99.
+        """
+        rows = _by_name(continente_items, "MANTG AMEND CRE WAYUP")
+        assert len(rows) == 1
+        assert rows[0].total_price == pytest.approx(4.99)
+        assert rows[0].weight == pytest.approx(1.0)
+        assert rows[0].price_unit == pytest.approx(4.99)
+
+    # ── Single unit: no weight ────────────────────────────────────────────────
+
+    def test_single_unit_no_weight(self, continente_items):
+        """
+        '(C) SNACK BAT OND C/SAL FORNO LAY S 1,69'
+        No weight token; weight and price_unit must both be None.
+        The POUPANCA discount line following this item must be skipped.
+        """
+        rows = _by_name(continente_items, "SNACK BAT OND C/SAL FORNO LAY S")
+        assert len(rows) == 1
+        assert rows[0].total_price == pytest.approx(1.69)
+        assert rows[0].weight is None
+        assert rows[0].price_unit is None
+
+    # ── Discount line skipping ────────────────────────────────────────────────
+
+    def test_poupanca_line_not_in_output(self, continente_items):
+        """
+        The fixture contains a 'POUPANCA 0,70' discount block.
+        Neither 'POUPANCA' nor its amount must appear as a ParsedItem —
+        discount lines are skipped; retail prices are stored as printed.
+        """
+        names = _unique_names(continente_items)
+        assert not any("POUPANCA" in name for name in names)
+
+    # ── Category header skipping ──────────────────────────────────────────────
+
+    def test_category_headers_ending_in_colon_skipped(self, continente_items):
+        """
+        Headers like 'Mercearia Salgada:' and 'Frutas e Legumes:' end with ':'
+        and have no VAT prefix — they are layout labels, not items.
+        """
+        names = _unique_names(continente_items)
+        assert not any(name.endswith(":") for name in names)
+
+    # ── Pattern 2: decimal weight × €/kg, full 3-field form ──────────────────
+
+    def test_pattern2_weight_kg_full_form(self, continente_items):
+        """
+        '(A) PIMENTO VERDE CNT KG' / '0,270 X 3,49 0,94'
+        Full 3-field qty line: weight=0.270 kg, stated_rate=3.49, total=0.94.
+        price_unit is computed from total/weight (not the receipt's stated rate)
+        for consistency: compute_price_unit(0.94, 0.27) = 3.48.
+        """
+        rows = _by_name(continente_items, "PIMENTO VERDE CNT KG")
+        assert len(rows) == 1
+        assert rows[0].total_price == pytest.approx(0.94)
+        assert rows[0].weight == pytest.approx(0.27)
+        assert rows[0].price_unit == pytest.approx(3.48)
+
+    # ── Pattern 2: decimal weight × €/kg, short form + 3rd line total ────────
+
+    def test_pattern2_weight_kg_short_form_with_third_line_total(self, continente_items):
+        """
+        '(A) CLEMENTINA ORRI KG' / '0,550 X 2,49' / '1,37'
+        Short 2-field qty line: total is on a separate third OCR line.
+        price_unit = compute_price_unit(1.37, 0.55) = 2.49.
+        """
+        rows = _by_name(continente_items, "CLEMENTINA ORRI KG")
+        assert len(rows) == 1
+        assert rows[0].total_price == pytest.approx(1.37)
+        assert rows[0].weight == pytest.approx(0.55)
+        assert rows[0].price_unit == pytest.approx(2.49)
+
+    # ── General guarantees ────────────────────────────────────────────────────
+
+    def test_all_raw_names_are_uppercase(self, continente_items):
+        """
+        raw_name must always be uppercase. The unique product key is
+        (raw_name, store) — mixed case would create duplicate product rows.
+        """
+        assert all(item.raw_name == item.raw_name.upper() for item in continente_items)
+
+    def test_parse_items_returns_empty_list_when_no_items_section(self):
+        """
+        If the OCR text lacks 'IVA DESCRICAO' or 'TOTAL A PAGAR', the parser
+        cannot delimit the items section and must return [] rather than crash.
+        Returning [] lets processor.py handle it as a recoverable failure.
+        """
+        parser = ContinenteParser("CONTINENTE\nSEM SECAO DE ARTIGOS")
+        assert parser.parse_items() == []
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# TestPingoDoceParser
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestPingoDoceParser:
+    """
+    Tests for PingoDoceParser using the real OCR fixture
+    (tests/fixtures/pingo_doce_example.txt).
+
+    All expected values were confirmed by running the parser against the
+    fixture and recording the actual output — not derived by hand.
+
+    Patterns covered by the fixture:
+        Format B  — inline price, weight token (MOUSSE CHOC.PD 150G)
+        Format B  — inline price, no weight (MANDARIN TANG 750)
+        Format B  — inline price, weight glued to brand code (MIST VEG SALT PD400G)
+        Format C  — price on next line + NU token (CAPS BUONDI DESC.10U)
+        Format C  — price on next line, no weight (MED PESC CAB IGL0500)
+        Format C  — price on next line + weight in name (IG LQ MA ME/L PD170G)
+        Format A  — inline qty+price block, weight pattern (FRANGO PEITO)
+        Format D  — short qty line + total on 3rd line (MANGA MATURADA)
+        NxWG      — no trailing word boundary needed (IG 00% MO&B 4X170GPD)
+        NU × qty  — NU units-per-pack combined with integer qty line
+                    (OVO M/L AR LIV PD 6U 2 X 2,09 → 12 rows)
+        VAT prefix 'C.' — period after letter is OCR noise; handled correctly
+        Discount lines skipped (Poupança Imediata, parenthesised amounts)
+        Category headers skipped (MERCEARIA + PET FOOD, TALHO, FRUTA, etc.)
+    """
+
+    # ── Date extraction ───────────────────────────────────────────────────────
+
+    def test_parse_date_returns_correct_date(self, pingo_doce_parser):
+        """
+        Date is on the store header line:
+        'C. Social: 33.808.115 EUR / Registo Produtor: 28/03/2026 20:12'
+        Expected: 28 March 2026.
+        """
+        assert pingo_doce_parser.parse_date() == date(2026, 3, 28)
+
+    def test_parse_date_raises_value_error_when_no_date_found(self):
+        """
+        If no DD/MM/YYYY pattern is found, parse_date() must raise ValueError
+        so the caller can handle it as a named failure, not a silent wrong date.
+        """
+        parser = PingoDoceParser("Pingo Doce\nArtigos\nE PRODUTO 1,00\nResumo")
+        with pytest.raises(ValueError):
+            parser.parse_date()
+
+    # ── Item count ────────────────────────────────────────────────────────────
+
+    def test_parse_items_total_count(self, pingo_doce_items):
+        """
+        The fixture yields 33 individual units across 10 distinct products:
+             1 × MOUSSE CHOC.PD
+            10 × CAPS BUONDI DESC     (NU=10)
+             1 × FRANGO PEITO ATP PD
+             1 × MANDARIN TANG 750
+             1 × MANGA MATURADA
+             1 × MED PESC CAB IGL0500
+             1 × MIST VEG SALT PD
+             4 × IG 00% MO&B PD      (NxWG=4)
+             1 × IG LQ MA ME/L PD
+            12 × OVO M/L AR LIV PD   (NU=6 × qty=2)
+        """
+        assert len(pingo_doce_items) == 33
+
+    # ── Format B: inline price, standalone weight token ───────────────────────
+
+    def test_format_b_inline_price_with_weight(self, pingo_doce_items):
+        """
+        'E MOUSSE CHOC.PD 150G 1.29'
+        Last token '1.29' uses a period decimal (OCR misread variant).
+        '150G' is a standalone weight token → 0.15 kg.
+        price_unit = compute_price_unit(1.29, 0.15) = 8.6.
+        """
+        rows = _by_name(pingo_doce_items, "MOUSSE CHOC.PD")
+        assert len(rows) == 1
+        assert rows[0].total_price == pytest.approx(1.29)
+        assert rows[0].weight == pytest.approx(0.15)
+        assert rows[0].price_unit == pytest.approx(8.6)
+
+    # ── Format B: inline price, no weight ────────────────────────────────────
+
+    def test_format_b_inline_price_pure_integer_in_name_not_a_weight(self, pingo_doce_items):
+        """
+        'C MANDARIN TANG 750 1,99'
+        '750' is a plain integer with no unit suffix — not a weight.
+        weight and price_unit must be None; '750' stays in raw_name.
+        """
+        rows = _by_name(pingo_doce_items, "MANDARIN TANG 750")
+        assert len(rows) == 1
+        assert rows[0].total_price == pytest.approx(1.99)
+        assert rows[0].weight is None
+        assert rows[0].price_unit is None
+
+    # ── Format B: inline price, weight token glued to brand code ─────────────
+
+    def test_format_b_weight_token_glued_to_brand_suffix(self, pingo_doce_items):
+        """
+        'C MIST VEG SALT PD400G 1,29'
+        '400G' is glued to 'PD' (brand suffix) with no space.
+        extract_weight_from_name must still find '400G' → 0.4 kg and the
+        weight token must be stripped, leaving 'MIST VEG SALT PD' as raw_name.
+        price_unit = compute_price_unit(1.29, 0.4) = 3.23.
+        """
+        rows = _by_name(pingo_doce_items, "MIST VEG SALT PD")
+        assert len(rows) == 1
+        assert rows[0].weight == pytest.approx(0.4)
+        assert rows[0].price_unit == pytest.approx(3.23)
+
+    # ── Format C: price on next line + NU token ───────────────────────────────
+
+    def test_format_c_nu_token_emits_correct_row_count(self, pingo_doce_items):
+        """
+        'E CAPS BUONDI DESC.10U' / '4,69'
+        NU token '10U' → 10 individual rows (one per capsule unit).
+        """
+        rows = _by_name(pingo_doce_items, "CAPS BUONDI DESC")
+        assert len(rows) == 10
+
+    def test_format_c_nu_per_unit_price(self, pingo_doce_items):
+        """Per-unit price = total / N = 4.69 / 10 = 0.469."""
+        rows = _by_name(pingo_doce_items, "CAPS BUONDI DESC")
+        assert all(item.total_price == pytest.approx(0.469) for item in rows)
+
+    def test_format_c_nu_token_and_trailing_dot_stripped_from_name(self, pingo_doce_items):
+        """
+        '10U' must be stripped from raw_name.
+        The trailing '.' from 'DESC.10U' → 'DESC.' must also be stripped
+        by clean_product_name.  Result: 'CAPS BUONDI DESC'.
+        """
+        names = _unique_names(pingo_doce_items)
+        assert "CAPS BUONDI DESC" in names
+        assert not any("10U" in name for name in names)
+
+    # ── Format A: inline qty+price block, weight (decimal) pattern ───────────
+
+    def test_format_a_inline_qty_block_weight_pattern(self, pingo_doce_items):
+        """
+        'C FRANGO PEITO ATP PD 0,746 X 6,59 4,92'
+        Full qty+price block at the end of the line.
+        qty_or_weight='0,746' contains a comma → decimal weight (kg).
+        price_unit = compute_price_unit(4.92, 0.746) = 6.60.
+        """
+        rows = _by_name(pingo_doce_items, "FRANGO PEITO ATP PD")
+        assert len(rows) == 1
+        assert rows[0].total_price == pytest.approx(4.92)
+        assert rows[0].weight == pytest.approx(0.746)
+        assert rows[0].price_unit == pytest.approx(6.60)
+
+    # ── Format D: short qty line + total on 3rd line ─────────────────────────
+
+    def test_format_d_short_qty_with_third_line_total(self, pingo_doce_items):
+        """
+        'C MANGA MATURADA' / '1,005 X 2,99' / '3,00'
+        Short 2-field qty line followed by total on a third line.
+        weight=1.005 kg; price_unit = compute_price_unit(3.00, 1.005) = 2.99.
+        """
+        rows = _by_name(pingo_doce_items, "MANGA MATURADA")
+        assert len(rows) == 1
+        assert rows[0].total_price == pytest.approx(3.00)
+        assert rows[0].weight == pytest.approx(1.005)
+        assert rows[0].price_unit == pytest.approx(2.99)
+
+    # ── Format C: price on next line, no weight ───────────────────────────────
+
+    def test_format_c_price_on_next_line_no_weight(self, pingo_doce_items):
+        """
+        'C MED PESC CAB IGL0500' / '10,69'
+        'IGL0500' ends in a number but has no weight unit (G, KG, etc.) —
+        must not be treated as a weight. weight and price_unit must be None.
+        """
+        rows = _by_name(pingo_doce_items, "MED PESC CAB IGL0500")
+        assert len(rows) == 1
+        assert rows[0].total_price == pytest.approx(10.69)
+        assert rows[0].weight is None
+        assert rows[0].price_unit is None
+
+    # ── NxWG without trailing word boundary ──────────────────────────────────
+
+    def test_nxwg_glued_brand_suffix_no_trailing_boundary(self, pingo_doce_items):
+        """
+        'C. IG 00% MO&B 4X170GPD 1,39'
+        The VAT prefix 'C.' (with OCR noise period) is stripped correctly.
+        NxWG token '4X170G' is immediately followed by 'PD' (no space).
+        The Pingo Doce NxWG regex has no trailing \\b so it still matches;
+        'PD' is preserved in raw_name: 'IG 00% MO&B PD'.
+        Emits 4 rows; weight=0.17 kg per unit.
+        """
+        rows = _by_name(pingo_doce_items, "IG 00% MO&B PD")
+        assert len(rows) == 4
+        assert all(item.total_price == pytest.approx(0.3475) for item in rows)
+        assert all(item.weight == pytest.approx(0.17) for item in rows)
+        assert all(item.price_unit == pytest.approx(2.04) for item in rows)
+
+    def test_nxwg_token_stripped_from_name(self, pingo_doce_items):
+        """'4X170G' must not appear in any raw_name in the output."""
+        names = _unique_names(pingo_doce_items)
+        assert not any("4X170G" in name for name in names)
+
+    # ── Format C: price on next line + standalone weight in name ─────────────
+
+    def test_format_c_price_on_next_line_with_weight_in_name(self, pingo_doce_items):
+        """
+        'C IG LQ MA ME/L PD170G' / '0,37'
+        '170G' is a standalone weight token (not NxWG — no X).
+        weight=0.17 kg; price_unit = compute_price_unit(0.37, 0.17) = 2.18.
+        raw_name: 'IG LQ MA ME/L PD' (token stripped).
+        """
+        rows = _by_name(pingo_doce_items, "IG LQ MA ME/L PD")
+        assert len(rows) == 1
+        assert rows[0].total_price == pytest.approx(0.37)
+        assert rows[0].weight == pytest.approx(0.17)
+        assert rows[0].price_unit == pytest.approx(2.18)
+
+    # ── NU × integer qty ──────────────────────────────────────────────────────
+
+    def test_nu_multiplied_by_integer_qty(self, pingo_doce_items):
+        """
+        'C OVO M/L AR LIV PD 6U 2 X 2,09 6,27'
+        Inline qty block: qty_packs=2, units_per_pack=6 (from '6U').
+        Total rows = 2 × 6 = 12.
+        Per-unit price = round_half_up(2.09 / 6, 4) = 0.3483.
+        """
+        rows = _by_name(pingo_doce_items, "OVO M/L AR LIV PD")
+        assert len(rows) == 12
+        assert all(item.total_price == pytest.approx(0.3483) for item in rows)
+
+    def test_nu_token_stripped_from_ovo_name(self, pingo_doce_items):
+        """'6U' must not appear in raw_name."""
+        names = _unique_names(pingo_doce_items)
+        assert "OVO M/L AR LIV PD" in names
+        assert not any("6U" in name for name in names)
+
+    # ── Discount and category line skipping ───────────────────────────────────
+
+    def test_poupanca_discount_lines_not_in_output(self, pingo_doce_items):
+        """
+        The fixture has several 'Poupança Imediata' lines and parenthesised
+        amounts like '(1,50)'. They have no VAT prefix and are automatically
+        skipped — retail prices are stored as printed, discounts not tracked.
+        """
+        names = _unique_names(pingo_doce_items)
+        assert not any("POUPAN" in name.upper() for name in names)
+
+    def test_category_headers_not_in_output(self, pingo_doce_items):
+        """
+        Category headers (MERCEARIA + PET FOOD, TALHO, FRUTA, CONGELADOS,
+        PRODUTOS LACTEOS, OVOS) have no VAT prefix — they are skipped by the
+        single VAT-prefix rule that governs the entire item parsing loop.
+        """
+        names = _unique_names(pingo_doce_items)
+        for header in ("TALHO", "FRUTA", "CONGELADOS", "OVOS"):
+            assert header not in names
+
+    # ── General guarantees ────────────────────────────────────────────────────
+
+    def test_all_raw_names_are_uppercase(self, pingo_doce_items):
+        """raw_names must be uppercase for consistent (raw_name, store) lookups."""
+        assert all(item.raw_name == item.raw_name.upper() for item in pingo_doce_items)
+
+    def test_parse_items_returns_empty_list_when_no_items_section(self):
+        """
+        If 'Artigos' or 'Resumo' anchors are absent, the parser cannot find
+        the items section and must return [] rather than crash.
+        """
+        parser = PingoDoceParser("Pingo Doce\nSEM ARTIGOS NEM RESUMO")
+        assert parser.parse_items() == []
