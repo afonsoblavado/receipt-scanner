@@ -10,7 +10,8 @@ A Python CLI tool that:
 
 - Accepts a supermarket receipt image (JPG/PNG)
 - Extracts raw text using Google Cloud Vision OCR
-- Parses the text into structured line items
+- Applies coordinate-aware line reconstruction to fix two-column layout failures
+- Parses the reconstructed text into structured line items
 - Stores everything in a SQLite database
 - Can export the database to CSV
 
@@ -97,6 +98,7 @@ receipt-scanner/
 │   └── schemas.py
 ├── ocr/
 │   ├── __init__.py
+│   ├── layout.py               (coordinate-aware line reconstruction — NEW)
 │   └── vision_client.py
 ├── parsers/
 │   ├── __init__.py
@@ -107,11 +109,15 @@ receipt-scanner/
 ├── rs/                         (virtual environment — not committed)
 └── tests/
     ├── __init__.py
-    ├── test_parsers.py         (68 tests — complete, all passing)
+    ├── test_layout.py          (13 tests — NEW)
+    ├── test_parsers.py         (75 tests — complete, all passing)
     └── fixtures/
+        ├── continente_column_layout.txt   (NEW)
         ├── continente_example.txt
         └── pingo_doce_example.txt
 ```
+
+Total tests: **88** (all passing). Run with: `rs\Scripts\python.exe -m pytest tests/ -v`
 
 ---
 
@@ -128,11 +134,17 @@ Pipeline/consultancy table only. Stores raw OCR output and image metadata. Never
 | id | INTEGER | PRIMARY KEY, AUTOINCREMENT |
 | store | TEXT | NOT NULL (lowercase: `'continente'` or `'pingo_doce'`) |
 | date | DATE | NOT NULL (extracted from receipt) |
-| raw_text | TEXT | NOT NULL (full OCR output, stored for debugging) |
+| raw_text | TEXT | NOT NULL (original Vision full_text_annotation.text, stored verbatim for debugging) |
+| raw_text_reconstructed | TEXT | NULL (coordinate-reconstructed text produced by ocr/layout.py; always stored when reconstruction ran; NULL only if geometry was unavailable and Vision fell back to its auto-merge) |
 | image_path | TEXT | NOT NULL (POSIX-format absolute path to original image file) |
 | created_at | TIMESTAMP | NOT NULL (timezone-aware UTC, auto-set on insert) |
 
 UNIQUE CONSTRAINT: `(image_path)` — prevents reprocessing the same receipt twice.
+
+**Existing databases:** when upgrading from before the layout feature, add the new column manually:
+```sql
+ALTER TABLE receipts ADD COLUMN raw_text_reconstructed TEXT;
+```
 
 ### TABLE: products
 
@@ -233,7 +245,9 @@ python main.py --enrich
 Receipt image
      ↓
 OCR (Google Vision)          ocr/vision_client.py
-     ↓
+     ↓  OcrResult(text, raw_text)
+Layout reconstruction        ocr/layout.py
+     ↓  OcrResult.text (reconstructed) / OcrResult.raw_text (original)
 Store detection              batch/processor.py
      ↓
 Parser                       parsers/<store>_parser.py
@@ -244,6 +258,15 @@ SQLAlchemy ORM               database/db.py
      ↓
 SQLite / PostgreSQL
 ```
+
+**Key architectural decision — `OcrResult` as OCR output:**
+
+`extract_text_from_image()` returns an `OcrResult` dataclass instead of a bare `str`. This gives callers two distinct text representations from a single API call:
+
+- `OcrResult.text` — coordinate-reconstructed text produced by `ocr/layout.py`. Passed to parsers. This is what the parsers always receive.
+- `OcrResult.raw_text` — the original `full_text_annotation.text` from Vision, stored verbatim in the DB as `receipts.raw_text`. Never passed to parsers — used for debugging and reprocessing only.
+
+When reconstruction falls back (no word geometry), `text == raw_text` and the interface is consistent.
 
 **Key architectural decision — `ParsedItem` as parser output:**
 
@@ -278,7 +301,7 @@ Seven Pydantic models:
 
 **`ParsedItem`** — Intermediate type produced by parsers and consumed by the repository. Contains only item-level facts: `raw_name`, `total_price`, `weight`, `price_unit`. No `receipt_id`, `date`, or `store`. This is the parser-to-repository contract.
 
-**`ReceiptCreate` / `ReceiptRead`** — Receipt metadata. `store` validator normalises to lowercase and enforces the supported set: `{"continente", "pingo_doce", "lidl", "elcorteingles"}`. `image_path` validator rejects empty strings.
+**`ReceiptCreate` / `ReceiptRead`** — Receipt metadata. `store` validator normalises to lowercase and enforces the supported set: `{"continente", "pingo_doce", "lidl", "elcorteingles"}`. `image_path` validator rejects empty strings. `raw_text_reconstructed: str | None = None` — stores the coordinate-reconstructed text; `None` when geometry was unavailable (rare).
 
 **`ProductCreate` / `ProductRead`** — Product enrichment model. `raw_name` validated non-empty. `store` validated against the same supported set.
 
@@ -294,7 +317,7 @@ SQLAlchemy 2.0 engine using `Mapped[]` / `mapped_column()` syntax. Engine create
 
 Three ORM models: `Receipt`, `Product`, `Purchase`.
 
-- **`Receipt`:** `UniqueConstraint("image_path")` — prevents duplicate receipt processing. `cascade="all, delete-orphan"` on purchases relationship.
+- **`Receipt`:** `UniqueConstraint("image_path")` — prevents duplicate receipt processing. `cascade="all, delete-orphan"` on purchases relationship. Now includes `raw_text_reconstructed: Mapped[str | None]` (nullable — see DB schema section for migration note).
 - **`Product`:** `UniqueConstraint("raw_name", "store")`.
 - **`Purchase`:** `ForeignKey("receipts.id", ondelete="CASCADE")`. Relationship back to `Receipt`.
 
@@ -324,7 +347,44 @@ All database operations live here. No other file touches the database directly.
 
 ### `ocr/vision_client.py` — COMPLETE
 
-Wraps Google Cloud Vision API. `extract_text_from_image(image_path) → str`. Uses `DOCUMENT_TEXT_DETECTION` (optimised for dense structured text). Raises `OCRError` (custom exception) for: file not found, API error, response-embedded error, empty OCR output. Google credentials loaded automatically via `GOOGLE_APPLICATION_CREDENTIALS` env var (Application Default Credentials pattern). Client initialised inside the function, not at module level — no credentials check on import.
+Wraps Google Cloud Vision API. `extract_text_from_image(image_path) → OcrResult`. Uses `DOCUMENT_TEXT_DETECTION` (optimised for dense structured text). Raises `OCRError` (custom exception) for: file not found, API error, response-embedded error, empty OCR output. Google credentials loaded automatically via `GOOGLE_APPLICATION_CREDENTIALS` env var (Application Default Credentials pattern). Client initialised inside the function, not at module level — no credentials check on import.
+
+**`OcrResult` dataclass** (defined in this module):
+```python
+@dataclass
+class OcrResult:
+    text: str      # coordinate-reconstructed text → fed to parsers
+    raw_text: str  # original full_text_annotation.text → stored in DB
+```
+`extract_text_from_image` calls `ocr/layout.py` after the API response and returns both representations. When reconstruction fails (no geometry), `text` falls back to `raw_text` and a WARNING is logged — the interface is always consistent.
+
+---
+
+### `ocr/layout.py` — COMPLETE (NEW)
+
+Coordinate-aware line reconstruction for Google Cloud Vision output.
+
+**WHY IT EXISTS:**
+Google Vision's `full_text_annotation.text` auto-merges words into lines optimised for prose. On receipts with a two-column layout (item name left, total price right), Vision places the right-column total on its own separate line instead of the same line as the quantity expression. This breaks all existing parser regexes, which expect `"1,015 X 2,49  2,53"` on one line but receive `"1,015 X 2,49"` and `"2,53"` on two different lines.
+
+The fix belongs here (not in the parsers) because it is an OCR-layer concern — every current and future parser benefits automatically.
+
+**ALGORITHM (`reconstruct_lines_from_annotation`):**
+1. Walk the annotation tree (`pages → blocks → paragraphs → words`) and collect each word as `(y_mid, x_left, height, word_text)`. Skip all-zero vertices (missing geometry).
+2. Compute a dynamic Y-proximity threshold: `median_height × _Y_THRESHOLD_FACTOR`. Using the median (not mean) makes it resistant to outliers like a large-font store logo. Using a factor (not fixed pixels) makes it scale-invariant across different camera zoom levels.
+3. Sort all words by `(y_mid, x_left)`.
+4. Group into lines: consecutive words whose Y midpoints differ by less than the threshold belong to the same receipt line.
+5. Within each group, sort by X (left→right) to restore reading order. Right-column prices land next to their quantity expressions.
+6. Return `"\n".join(" ".join(words) for each group)`.
+7. Return `None` if no geometry was found (caller falls back to `full_text_annotation.text`).
+
+**Tuning constant:**
+```python
+_Y_THRESHOLD_FACTOR: float = 0.2
+```
+**Known limitation:** If this value is set too high (e.g. 0.6), the algorithm over-merges lines on receipts with tight line spacing (observed on some Pingo Doce thermal receipts). The current value of 0.2 was found to work correctly for both Continente two-column layouts and Pingo Doce tightly-spaced layouts. If you add a new receipt format and observe unexpected line merges, lower this value. If column prices are still appearing on separate lines, raise it.
+
+**Fallback:** when `reconstruct_lines_from_annotation` returns `None`, `vision_client.py` logs a `WARNING` and uses `full_text_annotation.text` directly. Parsers receive a consistent string interface either way.
 
 ---
 
@@ -431,7 +491,7 @@ Inherits `BaseParser`. `store = "pingo_doce"`.
 
 Both comma (`1,29`) and period (`1.29`) decimal separators are accepted in price positions (OCR misread tolerance).
 
-**Date format:** `DD/MM/YYYY` scanned across all lines (appears on the store header line containing `"Registo Produtor:"`).
+**Date format:** `DD/MM/YYYY` or `YYYY-MM-DD` — both patterns are scanned across all lines. `DD/MM/YYYY` appears on most printed receipt layouts (the `"Registo Produtor:"` header line). `YYYY-MM-DD` (ISO format) can appear in the POS terminal footer line (e.g. `"051050 2026-03-22 13:00 0762 ..."`). Vision's coordinate reconstruction occasionally surfaces this ISO date when the header date is absent or over-merged. Both formats are accepted without preference; the first match wins.
 
 **Private helpers:**
 - `_find_items_section() → tuple[int|None, int|None]`
@@ -446,7 +506,7 @@ Both comma (`1,29`) and period (`1.29`) decimal separators are accepted in price
 - `_RE_PRICE_ONLY` — standalone price line
 - `_RE_NxWG_IN_NAME` — modified NxWG regex without trailing `\b` and with `(?<!\d)` leading boundary
 - `_RE_NU_IN_NAME` — `NU` unit-count token (`10U`, `6U`)
-- `_RE_DATE` — `DD/MM/YYYY`
+- `_RE_DATE` — named-group alternation: `(?P<dmy>\d{2}/\d{2}/\d{4})|(?P<iso>\d{4}-\d{2}-\d{2})` — matches either `DD/MM/YYYY` or `YYYY-MM-DD`
 
 ---
 
@@ -474,7 +534,14 @@ El Corte Inglés is in the validator's supported store set (`"elcorteingles"`) a
 
 **`collect_image_paths(inputs) → list[Path]`** — resolves mixed file/folder inputs, filters by `SUPPORTED_EXTENSIONS`, deduplicates via `p.resolve()`. Non-recursive folder scan — receipts are a flat collection.
 
-**`process_receipt(image_path) → ProcessingResult`** — orchestrates the full pipeline. Never raises. All exceptions caught and returned as `ProcessingResult(success=False)`. Steps: OCR → detect store → `parse_date()` → `parse_items()` → assemble `ReceiptCreate` → call `save_receipt_with_items()`. Handles `DuplicateReceiptError` as a named failure mode. Stores `image_path.resolve().as_posix()` for cross-platform path safety.
+**`process_receipt(image_path) → ProcessingResult`** — orchestrates the full pipeline. Never raises. All exceptions caught and returned as `ProcessingResult(success=False)`. Steps:
+1. OCR via `extract_text_from_image()` → `OcrResult`
+2. Store detection: `detect_store(ocr_result.text)` — uses the reconstructed text; store identifiers appear in the header where column layout issues don't occur
+3. Parse: `parser_class(ocr_result.text)` — parser always receives `ocr_result.text` (reconstructed). If the date is not found, the pipeline returns `ProcessingResult(success=False)` — there is no fallback date in production.
+4. Assemble `ReceiptCreate` with both `raw_text=ocr_result.raw_text` and `raw_text_reconstructed=ocr_result.text`
+5. Call `save_receipt_with_items()`.
+
+Handles `DuplicateReceiptError` as a named failure mode. Stores `image_path.resolve().as_posix()` for cross-platform path safety.
 
 ---
 
@@ -496,7 +563,7 @@ Imports: `init_db`, `get_all_purchases`, `propagate_product_enrichment`, `proces
 
 ### `tests/test_parsers.py` — COMPLETE
 
-68 tests across 3 classes. All passing. Run with: `pytest tests/test_parsers.py -v`
+75 tests across 4 classes. All passing. Run with: `pytest tests/test_parsers.py -v`
 
 **Test strategy:**
 - Store-specific parsers tested exclusively through their two public methods (`parse_date()`, `parse_items()`). Private helpers not called directly — covered implicitly.
@@ -514,7 +581,25 @@ Imports: `init_db`, `get_all_purchases`, `propagate_product_enrichment`, `proces
 
 **`TestContinenteParser`** (18 tests): Date extraction (2), item count (1), Pattern 3 NxWG with `*` separator (5), single unit inline price+weight (2), single unit price on next line (1), single unit no weight (1), POUPANCA skip (1), category header skip (1), Pattern 2 full form (1), Pattern 2 short form + third-line total (1), uppercase guarantee (1), empty section → `[]` (1).
 
-**`TestPingoDoceParser`** (21 tests): Date extraction (2), item count (1), Format B inline price+weight (1), Format B no weight (1), Format B weight glued to brand code (1), Format C NU token (3), Format A inline qty block (1), Format D short qty + third-line total (1), Format C no weight (1), NxWG no trailing boundary (2), Format C weight in name (1), NU × integer qty (2), discount skip (1), category skip (1), uppercase guarantee (1), empty section → `[]` (1).
+**`TestPingoDoceParser`** (22 tests): Date extraction — `DD/MM/YYYY` (1) + `YYYY-MM-DD` ISO format (1) + no-date ValueError (1), item count (1), Format B inline price+weight (1), Format B no weight (1), Format B weight glued to brand code (1), Format C NU token (3), Format A inline qty block (1), Format D short qty + third-line total (1), Format C no weight (1), NxWG no trailing boundary (2), Format C weight in name (1), NU × integer qty (2), discount skip (1), category skip (1), uppercase guarantee (1), empty section → `[]` (1).
+
+**`TestContinenteColumnLayout`** (6 tests): Tests the post-reconstruction text produced for a two-column Continente receipt. Uses `continente_column_layout.txt` fixture — a receipt where right-column prices have been correctly placed on the same line as their quantity expressions (as reconstruction produces). Covers: item count (1), price on same line as qty (1), weighted item with price_unit (1), DESCONTO skip (1), full `parse_items()` list (1), date extraction (1).
+
+---
+
+### `tests/test_layout.py` — COMPLETE (NEW)
+
+13 tests for `ocr/layout.py`. All passing.
+
+Uses `SimpleNamespace` mock objects to simulate Vision API word bounding boxes without touching the real API. Mocks mirror only the parts of the Vision proto that `reconstruct_lines_from_annotation` reads: `pages[*].blocks[*].paragraphs[*].words[*].bounding_box.vertices` and `.symbols`.
+
+**`TestReconstructLinesEdgeCases`** (3 tests): empty annotation → `None`, all-zero vertices → `None`, single word → that word as one line.
+
+**`TestReconstructLinesSingleLine`** (3 tests): two words at the same Y → one line; words at same Y but shuffled X → X-sorted output; words spanning a small Y range within threshold → merged to one line.
+
+**`TestReconstructLinesMultipleLines`** (2 tests): words on clearly separate Y levels → separate lines in correct order; zero-height bounding boxes (geometry noise) are excluded from threshold computation but still placed on a line.
+
+**`TestReconstructLinesColumnSplit`** (5 tests): the key regression scenario — a left-column quantity expression and a right-column total at the same Y midpoint merge onto one line, while the next item at a clearly different Y stays separate. Key test: `test_column_split_total_lands_on_qty_line` — verifies that `"2,53"` lands on the same line as `"1,015 X 2,49"` when their Y midpoints are within the threshold.
 
 ---
 
@@ -525,6 +610,16 @@ Real OCR fixture for Continente parser tests. Date: 26/03/2026. Source: `Nro:FS 
 Covers: NxWG token `3*90G` (with `*` OCR variant), single unit inline price+weight, single unit price on next line, single unit no weight, POUPANCA discount skip, category headers ending in `:`, Pattern 2 full form (`0,270 X 3,49 0,94`), Pattern 2 short form (`0,550 X 2,49` / total on third line).
 
 Parser output: 8 individual units across 6 distinct products.
+
+---
+
+### `tests/fixtures/continente_column_layout.txt` — COMPLETE (NEW)
+
+Fixture representing the **post-reconstruction** form of a two-column Continente receipt. This is the text that `ocr/layout.py` would produce — right-column prices already placed on the same line as their quantity expressions.
+
+Key line: `(A) CLEMENTINA  1,015 X 2,49  2,53` — demonstrates that the weighted qty+price block is on the same line, which is what the parser expects.
+
+Used exclusively by `TestContinenteColumnLayout` in `test_parsers.py`.
 
 ---
 

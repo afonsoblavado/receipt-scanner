@@ -162,6 +162,14 @@ class Receipt(Base):
     store: Mapped[str] = mapped_column(String, nullable=False)
     date: Mapped[date] = mapped_column(Date, nullable=False)
     raw_text: Mapped[str] = mapped_column(Text, nullable=False)
+    # Coordinate-reconstructed text produced by ocr/layout.py.
+    # Stored alongside raw_text so both the original Vision output and the
+    # reconstructed version are available without re-scanning the image.
+    # Nullable: rows saved before this column was introduced have NULL here.
+    # NOTE: SQLite does not auto-add new columns to existing tables via
+    # create_all(). If you have an existing database, run:
+    #   ALTER TABLE receipts ADD COLUMN raw_text_reconstructed TEXT;
+    raw_text_reconstructed: Mapped[str | None] = mapped_column(Text, nullable=True)
     image_path: Mapped[str] = mapped_column(String, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime,

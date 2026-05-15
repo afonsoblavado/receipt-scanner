@@ -39,10 +39,13 @@ FAILURE STRATEGY:
 """
 
 import logging
+from dataclasses import dataclass
 from pathlib import Path
 
 from google.cloud import vision
 from google.api_core.exceptions import GoogleAPIError
+
+from ocr.layout import reconstruct_lines_from_annotation
 
 # ---------------------------------------------------------------------------
 # Module-level logger.
@@ -72,26 +75,79 @@ class OCRError(Exception):
     pass
 
 
-def extract_text_from_image(image_path: str | Path) -> str:
+# ---------------------------------------------------------------------------
+# OcrResult — returned by extract_text_from_image.
+#
+# WHY TWO FIELDS INSTEAD OF JUST A STRING:
+#     After adding coordinate-aware line reconstruction (ocr/layout.py), there
+#     are two distinct versions of the OCR text:
+#
+#       text     — the coordinate-reconstructed string that parsers consume.
+#                  Right-column prices are placed on the same line as their
+#                  left-column quantity expressions, so existing parser regexes
+#                  match them correctly.
+#
+#       raw_text — the original full_text_annotation.text from Google Vision,
+#                  stored verbatim in the database for debugging and reprocessing.
+#                  Preserving the unmodified Vision output means that if the
+#                  reconstruction ever introduces a bug, the original data is
+#                  still available to re-run reconstruction offline without
+#                  re-scanning the image.
+#
+#     When reconstruction falls back (no geometry data), text == raw_text and
+#     both fields carry the same string — the interface is consistent either way.
+#
+# WHY A DATACLASS AND NOT A NAMEDTUPLE:
+#     A dataclass is more readable at call sites (OcrResult(text=..., raw_text=...))
+#     and easier to extend (e.g. add confidence metadata later) without breaking
+#     callers that unpack a namedtuple by position.
+# ---------------------------------------------------------------------------
+@dataclass
+class OcrResult:
     """
-    Send a receipt image to Google Cloud Vision and return the extracted text.
+    The result of OCR processing for a single receipt image.
 
-    Uses DOCUMENT_TEXT_DETECTION, which is optimised for dense structured text such as receipts, invoices, and printed documents.
-    Returns the full page text as a single string with newlines preserving the detected line breaks.
+    Attributes:
+        text:     Coordinate-reconstructed text, ready for parser consumption.
+                  Words are re-grouped by bounding box Y proximity so that
+                  two-column receipt layouts (item name left, price right)
+                  are correctly merged onto the same line.
+                  Equals raw_text if no geometry data is available (fallback).
+        raw_text: The original full_text_annotation.text from Google Vision,
+                  stored in the database for debugging and reprocessing.
+    """
+    text: str
+    raw_text: str
+
+
+def extract_text_from_image(image_path: str | Path) -> OcrResult:
+    """
+    Send a receipt image to Google Cloud Vision and return the extracted text
+    as an OcrResult containing both a coordinate-reconstructed string (for
+    parsers) and the original Vision output (for storage and debugging).
+
+    Uses DOCUMENT_TEXT_DETECTION, which is optimised for dense structured text
+    such as receipts, invoices, and printed documents.  The word-level bounding
+    boxes that this feature returns are used by ocr/layout.py to re-group words
+    into lines that respect the receipt's two-column physical layout.
 
     Args:
         image_path: Path to the image file (JPG or PNG).
                     Accepts both a plain string and a pathlib.Path object.
 
     Returns:
-        A single string containing the full OCR output, with '\n' characters separating lines exactly as Google Vision detected them.
+        OcrResult with:
+            text     — coordinate-reconstructed text for parser consumption.
+            raw_text — original full_text_annotation.text for DB storage.
+        If no word geometry is available, text falls back to raw_text.
 
     Raises:
-        OCRError: If the file does not exist, the API call fails, or the image contains no detectable text.
+        OCRError: If the file does not exist, the API call fails, or the
+                  image contains no detectable text.
 
     Example:
-        >>> text = extract_text_from_image("data/receipts/continente_001.jpg")
-        >>> print(text[:200])
+        >>> result = extract_text_from_image("data/receipts/continente_001.jpg")
+        >>> print(result.text[:200])
         CONTINENTE
         NIF: 500 762 515
         LEITE MIMOSA 1L
@@ -179,11 +235,40 @@ def extract_text_from_image(image_path: str | Path) -> str:
             "Check that the image is a clear, well-lit receipt photograph."
         )
 
+    # ------------------------------------------------------------------
+    # Step 6: Coordinate-aware line reconstruction.
+    # WHY: full_text_annotation.text is Vision's auto-merged string.  For
+    # two-column receipt layouts (item name left, price right), Vision
+    # occasionally places a right-column total on the next text line instead
+    # of the current one, creating an orphan price the parsers cannot match.
+    # reconstruct_lines_from_annotation re-groups words by their physical
+    # Y-midpoint coordinates, restoring the correct column alignment.
+    # See ocr/layout.py for the full rationale and algorithm.
+    #
+    # FALLBACK: if no geometry data is available (very low-quality image),
+    # reconstruct_lines_from_annotation returns None and we fall back to
+    # full_text_annotation.text with a WARNING.  The parsers still run on
+    # the original text; they may miss the orphan price, but the pipeline
+    # does not crash and the failure is surfaced in the logs.
+    # ------------------------------------------------------------------
+    reconstructed = reconstruct_lines_from_annotation(
+        response.full_text_annotation
+    )
+
+    if reconstructed is None:
+        logger.warning(
+            "Line reconstruction failed for '%s' (no word geometry). "
+            "Falling back to full_text_annotation.text — column-split prices "
+            "may not be correctly associated with their items.",
+            image_path.name,
+        )
+        reconstructed = full_text
+
     logger.info(
         "OCR complete. Extracted %d characters, %d lines from '%s'.",
-        len(full_text),
-        full_text.count("\n") + 1,
+        len(reconstructed),
+        reconstructed.count("\n") + 1,
         image_path.name,
     )
 
-    return full_text
+    return OcrResult(text=reconstructed, raw_text=full_text)

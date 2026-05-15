@@ -588,10 +588,22 @@ class TestPingoDoceParser:
         """
         assert pingo_doce_parser.parse_date() == date(2026, 3, 28)
 
+    def test_parse_date_iso_format(self):
+        """
+        Vision's coordinate reconstruction sometimes produces dates in
+        YYYY-MM-DD (ISO) format rather than DD/MM/YYYY.  Both must be accepted.
+        """
+        parser = PingoDoceParser(
+            "Pingo Doce\nC. Social: 33.808.115 EUR 2026-03-22 20:12\n"
+            "Artigos\nE PRODUTO 1,00\nResumo"
+        )
+        assert parser.parse_date() == date(2026, 3, 22)
+
     def test_parse_date_raises_value_error_when_no_date_found(self):
         """
-        If no DD/MM/YYYY pattern is found, parse_date() must raise ValueError
-        so the caller can handle it as a named failure, not a silent wrong date.
+        If no date pattern (DD/MM/YYYY or YYYY-MM-DD) is found, parse_date()
+        must raise ValueError so the caller handles it as a named failure,
+        not a silent wrong date.
         """
         parser = PingoDoceParser("Pingo Doce\nArtigos\nE PRODUTO 1,00\nResumo")
         with pytest.raises(ValueError):
@@ -817,3 +829,120 @@ class TestPingoDoceParser:
         """
         parser = PingoDoceParser("Pingo Doce\nSEM ARTIGOS NEM RESUMO")
         assert parser.parse_items() == []
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# TestContinenteColumnLayout
+#
+# This test class verifies that ContinenteParser correctly handles OCR text
+# that has been repaired by ocr/layout.py.
+#
+# PROBLEM REPRODUCED:
+#   On Continente receipts with a two-column layout, Google Vision's auto-merge
+#   occasionally places a right-column total on the NEXT text line instead of
+#   on the same line as its quantity expression:
+#
+#     BROKEN Vision output:
+#       (A) CLEMENTINA
+#       1,015 X 2,49          ← no total here (total slipped to wrong line)
+#       (A) UVA ROS/PR S/GR SWEET VALE ROSA
+#       2,53                  ← orphan total; parser cannot associate it
+#       3,29
+#
+#     FIXED by layout.py (coordinate reconstruction):
+#       (A) CLEMENTINA
+#       1,015 X 2,49 2,53     ← total now on the same line as qty expression
+#       (A) UVA ROS/PR S/GR SWEET VALE ROSA
+#       3,29
+#
+#   The fixture tests/fixtures/continente_column_layout.txt contains the FIXED
+#   (reconstructed) form — what the parser receives after layout.py has run.
+#   These tests verify that the parser handles it correctly.
+#
+# WHY TEST THE FIXED FORM (NOT THE BROKEN FORM):
+#   The parser tests are unit tests of parser logic.  Testing the broken form
+#   would be testing a failure mode of the OCR layer, not the parser.
+#   The OCR layer's reconstruction is covered by tests/test_layout.py.
+#   Testing the fixed form here closes the integration gap: layout.py produces
+#   the right text → parser handles it correctly.
+# ─────────────────────────────────────────────────────────────────────────────
+
+@pytest.fixture(scope="module")
+def column_layout_parser() -> ContinenteParser:
+    """ContinenteParser instance built from the column-layout fixture."""
+    return ContinenteParser(_read_fixture("continente_column_layout.txt"))
+
+
+@pytest.fixture(scope="module")
+def column_layout_items(column_layout_parser: ContinenteParser) -> list[ParsedItem]:
+    """Parsed items from the column-layout fixture, computed once for the module."""
+    return column_layout_parser.parse_items()
+
+
+class TestContinenteColumnLayout:
+    """
+    Tests for ContinenteParser using the column-layout fixture
+    (tests/fixtures/continente_column_layout.txt).
+
+    This fixture represents the FIXED (post-reconstruction) OCR text for the
+    specific Continente column-split failure case described in the project docs.
+
+    Items in the fixture:
+        MANGA            — single item, price on next line, no weight
+        CLEMENTINA       — Pattern 2: full qty line (weight × €/kg × total on one line)
+        UVA ROS/PR ...   — single item, price on next line, no weight
+        DESCONTO DIRETO  — skipped (discount line)
+        0,45             — skipped (discount amount, no VAT prefix)
+    """
+
+    def test_correct_item_count(self, column_layout_items):
+        """
+        The fixture produces exactly 3 items: MANGA, CLEMENTINA, and UVA.
+        DESCONTO DIRETO and its amount (0,45) are both skipped.
+        """
+        assert len(column_layout_items) == 3
+
+    def test_manga_parsed_correctly(self, column_layout_items):
+        """
+        MANGA has no weight token and no quantity line — just a price on the
+        next OCR line (2,21).  It must be stored as a single item, no weight.
+        """
+        rows = _by_name(column_layout_items, "MANGA")
+        assert len(rows) == 1
+        assert rows[0].total_price == pytest.approx(2.21)
+        assert rows[0].weight is None
+        assert rows[0].price_unit is None
+
+    def test_clementina_full_qty_line_parsed_correctly(self, column_layout_items):
+        """
+        The key test: '1,015 X 2,49 2,53' is a full 3-field qty line produced
+        by layout.py joining the left-column expression with the right-column
+        total.  The parser must match it via _RE_QTY_LINE_FULL and return:
+            weight=1.015, price_unit=2.49, total_price=2.53.
+        """
+        rows = _by_name(column_layout_items, "CLEMENTINA")
+        assert len(rows) == 1
+        assert rows[0].total_price == pytest.approx(2.53)
+        assert rows[0].weight == pytest.approx(1.015)
+        assert rows[0].price_unit == pytest.approx(2.49)
+
+    def test_uva_parsed_correctly(self, column_layout_items):
+        """
+        UVA ROS/PR S/GR SWEET VALE ROSA has its price on the next line (3,29).
+        Must be parsed as a single item, no weight.
+        """
+        rows = _by_name(column_layout_items, "UVA ROS/PR S/GR SWEET VALE ROSA")
+        assert len(rows) == 1
+        assert rows[0].total_price == pytest.approx(3.29)
+        assert rows[0].weight is None
+        assert rows[0].price_unit is None
+
+    def test_desconto_direto_not_in_output(self, column_layout_items):
+        """DESCONTO DIRETO is a discount marker — it must be skipped entirely."""
+        names = _unique_names(column_layout_items)
+        assert not any("DESCONTO" in name for name in names)
+
+    def test_all_raw_names_are_uppercase(self, column_layout_items):
+        """All raw_names must be uppercase for consistent product table lookups."""
+        assert all(item.raw_name == item.raw_name.upper() for item in column_layout_items)
+

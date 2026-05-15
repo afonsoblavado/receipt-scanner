@@ -30,7 +30,7 @@ import logging
 from pathlib import Path
 from datetime import date
 
-from ocr.vision_client import extract_text_from_image, OCRError
+from ocr.vision_client import extract_text_from_image, OCRError, OcrResult
 from parsers.continente_parser import ContinenteParser
 from parsers.pingo_doce_parser import PingoDoceParser
 from parsers.base_parser import BaseParser
@@ -220,7 +220,7 @@ def process_receipt(image_path: str | Path) -> ProcessingResult:
     # Step 1: OCR
     # ------------------------------------------------------------------
     try:
-        raw_text = extract_text_from_image(image_path)
+        ocr_result: OcrResult = extract_text_from_image(image_path)
     except OCRError as exc:
         return ProcessingResult(
             image_path=image_path,
@@ -230,8 +230,13 @@ def process_receipt(image_path: str | Path) -> ProcessingResult:
 
     # ------------------------------------------------------------------
     # Step 2: Store detection
+    # WHY ocr_result.text (not .raw_text):
+    #     Store identifiers appear near the top of the receipt where Vision's
+    #     column merging does not cause problems (no two-column layout in the
+    #     header).  Using the reconstructed text is consistent with the rest
+    #     of the pipeline and avoids branching on which field to read.
     # ------------------------------------------------------------------
-    parser_class = detect_store(raw_text)
+    parser_class = detect_store(ocr_result.text)
 
     if parser_class is None:
         return ProcessingResult(
@@ -240,7 +245,7 @@ def process_receipt(image_path: str | Path) -> ProcessingResult:
             error="Could not identify store from receipt. Check OCR output.",
         )
 
-    parser: BaseParser = parser_class(raw_text)
+    parser: BaseParser = parser_class(ocr_result.text)
 
     # ------------------------------------------------------------------
     # Step 3: Parse date and line items
@@ -304,7 +309,8 @@ def process_receipt(image_path: str | Path) -> ProcessingResult:
         receipt_create = ReceiptCreate(
             store=parser.store,
             date=receipt_date,
-            raw_text=raw_text,
+            raw_text=ocr_result.raw_text,
+            raw_text_reconstructed=ocr_result.text,
             image_path=image_path.resolve().as_posix(),
         )
         receipt_id, count = save_receipt_with_items(receipt_create, purchases)

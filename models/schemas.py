@@ -128,15 +128,21 @@ class ReceiptCreate(BaseModel):
 
     Fields
     ------
-    store      : supermarket name (mandatory)
-    date       : purchase date extracted from the receipt (mandatory)
-    raw_text   : full unprocessed OCR output, stored for debugging and reprocessing
-    image_path : path to the original receipt image file
+    store                  : supermarket name (mandatory)
+    date                   : purchase date extracted from the receipt (mandatory)
+    raw_text               : original full_text_annotation.text from Google Vision,
+                             stored verbatim for debugging and reprocessing.
+    raw_text_reconstructed : coordinate-reconstructed text produced by ocr/layout.py,
+                             stored alongside raw_text so both the original Vision output
+                             and the reconstructed version are available post-hoc.
+                             None only for receipts scanned before this field was added.
+    image_path             : path to the original receipt image file
     """
 
     store: str
     date: date
     raw_text: str
+    raw_text_reconstructed: str | None = None
     image_path: str
 
     @field_validator("store")
