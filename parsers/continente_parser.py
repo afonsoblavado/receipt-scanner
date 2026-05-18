@@ -93,10 +93,10 @@ class ContinenteParser(BaseParser):
     #   Full  (3-field):  "1,015 X 2,49 2,53"   — all on one line
     #   Short (2-field):  "5 X 0,20"             — total on the NEXT line
     _RE_QTY_LINE_FULL = re.compile(
-        r"^(?P<qty_or_weight>[\d,\.]+)\s+[Xx]\s+(?P<unit_price>[\d,]+)\s+(?P<total_price>[\d,]+)$"
+        r"^(?P<qty_or_weight>[\d,\.]+)\s+[Xx]\s+(?P<unit_price>[\d,\.]+)\s+(?P<total_price>[\d,\.]+)$"
     )
     _RE_QTY_LINE_SHORT = re.compile(
-        r"^(?P<qty_or_weight>[\d,\.]+)\s+[Xx]\s+(?P<unit_price>[\d,]+)$"
+        r"^(?P<qty_or_weight>[\d,\.]+)\s+[Xx]\s+(?P<unit_price>[\d,\.]+)$"
     )
 
     # Matches a standalone price line — a line that contains ONLY a decimal price.

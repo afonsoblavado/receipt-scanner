@@ -116,13 +116,13 @@ class PingoDoceParser(BaseParser):
     #   unit_price    : price per unit or price per kg
     #   total_price   : total charged for this line
     _RE_QTY_LINE_FULL = re.compile(
-        r"(?P<qty_or_weight>[\d,\.]+)\s+[Xx]\s+(?P<unit_price>[\d,]+)\s+(?P<total_price>[\d,]+)$"
+        r"(?P<qty_or_weight>[\d,\.]+)\s+[Xx]\s+(?P<unit_price>[\d,\.]+)\s+(?P<total_price>[\d,\.]+)$"
     )
 
     # Matches a short qty line with no total (total is on the following line).
     # Only used as .match() on a standalone next line (not as inline search).
     _RE_QTY_LINE_SHORT = re.compile(
-        r"^(?P<qty_or_weight>[\d,\.]+)\s+[Xx]\s+(?P<unit_price>[\d,]+)$"
+        r"^(?P<qty_or_weight>[\d,\.]+)\s+[Xx]\s+(?P<unit_price>[\d,\.]+)$"
     )
 
     # Matches a standalone price line (a line that contains only a price).
