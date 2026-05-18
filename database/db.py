@@ -161,15 +161,30 @@ class Receipt(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     store: Mapped[str] = mapped_column(String, nullable=False)
     date: Mapped[date] = mapped_column(Date, nullable=False)
-    raw_text: Mapped[str] = mapped_column(Text, nullable=False)
-    # Coordinate-reconstructed text produced by ocr/layout.py.
-    # Stored alongside raw_text so both the original Vision output and the
-    # reconstructed version are available without re-scanning the image.
+    # Full OCR text after the complete processing pipeline:
+    #
+    #   1. Image read from disk as raw bytes.
+    #   2. Deskew (ocr/deskew.py)
+    #         Detects and corrects tilt / rotation so that Vision receives a
+    #         straight, axis-aligned image — improving character recognition
+    #         quality on hand-held receipt photos.
+    #   3. Google Cloud Vision DOCUMENT_TEXT_DETECTION
+    #         Returns full_text_annotation with per-word bounding boxes.
+    #         This mode is optimised for dense, structured printed text such
+    #         as receipts, invoices, and labels.
+    #   4. Coordinate reconstruction (ocr/layout.py)
+    #         Re-groups Vision's word tokens by bounding-box Y proximity.
+    #         Two-column receipt layouts print the item name on the left and
+    #         its price on the right; Vision sometimes emits those as separate
+    #         lines.  This step merges them onto the same line so that parser
+    #         regexes (which expect "ITEM NAME  PRICE" on one line) work
+    #         correctly.
+    #
     # Nullable: rows saved before this column was introduced have NULL here.
     # NOTE: SQLite does not auto-add new columns to existing tables via
     # create_all(). If you have an existing database, run:
-    #   ALTER TABLE receipts ADD COLUMN raw_text_reconstructed TEXT;
-    raw_text_reconstructed: Mapped[str | None] = mapped_column(Text, nullable=True)
+    #   ALTER TABLE receipts ADD COLUMN ocr_text TEXT;
+    ocr_text: Mapped[str | None] = mapped_column(Text, nullable=True)
     image_path: Mapped[str] = mapped_column(String, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime,

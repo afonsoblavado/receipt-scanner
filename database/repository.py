@@ -177,7 +177,7 @@ def save_receipt_with_items(
     Parameters
     ----------
     receipt : ReceiptCreate
-        Validated receipt metadata (store, date, raw_text, image_path).
+        Validated receipt metadata (store, date, ocr_text, image_path).
     items : list[ParsedItem]
         Item-level facts produced by the parser \u2014 no receipt_id, no
         store, no date (those come from `receipt`).

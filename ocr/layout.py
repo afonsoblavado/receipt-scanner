@@ -215,6 +215,6 @@ def reconstruct_lines_from_annotation(annotation) -> Optional[str]:
     #
     # Single-space word joining is intentional: parsers use .split()
     # (whitespace-agnostic), so preserving receipt column spacing adds no
-    # parsing value and would bloat the stored raw_text_reconstructed field.
+    # parsing value and would bloat the stored ocr_text field.
     # ------------------------------------------------------------------
     return "\n".join(" ".join(w[3] for w in line) for line in lines)

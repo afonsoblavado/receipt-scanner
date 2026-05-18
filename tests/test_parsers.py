@@ -165,7 +165,7 @@ class TestBaseParserUtilities:
     def _setup(self):
         """
         Create a fresh _MinimalParser before each test in this class.
-        The raw_text passed to __init__ is irrelevant for utility tests —
+        The ocr_text passed to __init__ is irrelevant for utility tests —
         self.lines is never read by the methods under test here.
         """
         self.p = _MinimalParser("dummy text for utility tests")

@@ -95,7 +95,7 @@ class ProcessingResult:
     receipt_date: Optional[date] = None
 
 
-def detect_store(raw_text: str) -> Optional[type[BaseParser]]:
+def detect_store(ocr_text: str) -> Optional[type[BaseParser]]:
     """
     Scan the OCR text to identify which store the receipt is from.
 
@@ -103,7 +103,7 @@ def detect_store(raw_text: str) -> Optional[type[BaseParser]]:
     Receipts always print the store name near the top, so limiting the scan avoids false positives from product names lower in the receipt (unlikely, but defensive).
 
     Args:
-        raw_text: Full OCR output string from vision_client.py.
+        ocr_text: Full OCR output string from vision_client.py.
 
     Returns:
         The parser class to use (e.g. ContinenteParser), or None if no known store identifier was found.
@@ -112,7 +112,7 @@ def detect_store(raw_text: str) -> Optional[type[BaseParser]]:
     The store name may appear with extra text on the same line, so  we use 'in' (substring match) rather than exact equality.
     """
     # Only scan the header section of the receipt
-    header_lines = raw_text.splitlines()[:20]
+    header_lines = ocr_text.splitlines()[:20]
     header_text = "\n".join(header_lines).upper()  # normalise case for matching
 
     for identifier, parser_class in STORE_IDENTIFIERS.items():
@@ -230,11 +230,6 @@ def process_receipt(image_path: str | Path) -> ProcessingResult:
 
     # ------------------------------------------------------------------
     # Step 2: Store detection
-    # WHY ocr_result.text (not .raw_text):
-    #     Store identifiers appear near the top of the receipt where Vision's
-    #     column merging does not cause problems (no two-column layout in the
-    #     header).  Using the reconstructed text is consistent with the rest
-    #     of the pipeline and avoids branching on which field to read.
     # ------------------------------------------------------------------
     parser_class = detect_store(ocr_result.text)
 
@@ -309,8 +304,7 @@ def process_receipt(image_path: str | Path) -> ProcessingResult:
         receipt_create = ReceiptCreate(
             store=parser.store,
             date=receipt_date,
-            raw_text=ocr_result.raw_text,
-            raw_text_reconstructed=ocr_result.text,
+            ocr_text=ocr_result.text,
             image_path=image_path.resolve().as_posix(),
         )
         receipt_id, count = save_receipt_with_items(receipt_create, purchases)

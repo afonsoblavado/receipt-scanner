@@ -144,17 +144,19 @@ Pipeline/consultancy table only. Stores raw OCR output and image metadata. Never
 | id | INTEGER | PRIMARY KEY, AUTOINCREMENT |
 | store | TEXT | NOT NULL (lowercase: `'continente'` or `'pingo_doce'`) |
 | date | DATE | NOT NULL (extracted from receipt) |
-| raw_text | TEXT | NOT NULL (original Vision full_text_annotation.text, stored verbatim for debugging) |
-| raw_text_reconstructed | TEXT | NULL (coordinate-reconstructed text produced by ocr/layout.py; always stored when reconstruction ran; NULL only if geometry was unavailable and Vision fell back to its auto-merge) |
+| ocr_text | TEXT | NULL (fully-processed OCR string: deskewed + Vision + coordinate-reconstructed; NULL only for receipts scanned before this column was introduced) |
 | image_path | TEXT | NOT NULL (POSIX-format absolute path to original image file) |
 | created_at | TIMESTAMP | NOT NULL (timezone-aware UTC, auto-set on insert) |
 
 UNIQUE CONSTRAINT: `(image_path)` — prevents reprocessing the same receipt twice.
 
-**Existing databases:** when upgrading from before the layout feature, add the new column manually:
+**Existing databases:** when upgrading from before this refactoring, apply the following migration manually:
 ```sql
-ALTER TABLE receipts ADD COLUMN raw_text_reconstructed TEXT;
+ALTER TABLE receipts DROP COLUMN raw_text;
+ALTER TABLE receipts DROP COLUMN raw_text_reconstructed;
+ALTER TABLE receipts ADD COLUMN ocr_text TEXT;
 ```
+Note: `DROP COLUMN` requires SQLite 3.35.0+ (released 2021). If on an older SQLite version, recreate the table instead.
 
 ### TABLE: products
 
@@ -257,9 +259,9 @@ Receipt image
 Image deskewing              ocr/deskew.py  (called inside vision_client.py, before the API call)
      ↓  deskewed JPEG bytes (internal — DeskewResult logged at DEBUG, not exposed in OcrResult)
 OCR (Google Vision)          ocr/vision_client.py
-     ↓  OcrResult(text, raw_text)
+     ↓  OcrResult(text)
 Layout reconstruction        ocr/layout.py
-     ↓  OcrResult.text (reconstructed) / OcrResult.raw_text (original)
+     ↓  OcrResult.text
 Store detection              batch/processor.py
      ↓
 Parser                       parsers/<store>_parser.py
@@ -275,12 +277,11 @@ SQLite / PostgreSQL
 
 **Key architectural decision — `OcrResult` as OCR output:**
 
-`extract_text_from_image()` returns an `OcrResult` dataclass instead of a bare `str`. This gives callers two distinct text representations from a single API call:
+`extract_text_from_image()` returns an `OcrResult` dataclass instead of a bare `str`. Using a dataclass rather than a plain string keeps the return type self-documenting and easy to extend (e.g. add confidence metadata, language hints, or page count) without breaking callers.
 
-- `OcrResult.text` — coordinate-reconstructed text produced by `ocr/layout.py`. Passed to parsers. This is what the parsers always receive.
-- `OcrResult.raw_text` — the original `full_text_annotation.text` from Vision, stored verbatim in the DB as `receipts.raw_text`. Never passed to parsers — used for debugging and reprocessing only.
+- `OcrResult.text` — the single, fully-processed OCR string: deskewed, Vision-extracted, and coordinate-reconstructed. Passed to parsers and stored in `receipts.ocr_text`.
 
-When reconstruction falls back (no word geometry), `text == raw_text` and the interface is consistent.
+When reconstruction falls back (no word geometry), `text` falls back to the raw Vision string and the interface is consistent.
 
 **Key architectural decision — deskewing before OCR, not after:**
 
@@ -456,7 +457,7 @@ Seven Pydantic models:
 
 **`ParsedItem`** — Intermediate type produced by parsers and consumed by the repository. Contains only item-level facts: `raw_name`, `total_price`, `weight`, `price_unit`. No `receipt_id`, `date`, or `store`. This is the parser-to-repository contract.
 
-**`ReceiptCreate` / `ReceiptRead`** — Receipt metadata. `store` validator normalises to lowercase and enforces the supported set: `{"continente", "pingo_doce", "lidl", "elcorteingles"}`. `image_path` validator rejects empty strings. `raw_text_reconstructed: str | None = None` — stores the coordinate-reconstructed text; `None` when geometry was unavailable (rare).
+**`ReceiptCreate` / `ReceiptRead`** — Receipt metadata. `store` validator normalises to lowercase and enforces the supported set: `{"continente", "pingo_doce", "lidl", "elcorteingles"}`. `image_path` validator rejects empty strings. `ocr_text: str | None = None` — stores the fully-processed OCR string (deskewed + Vision + coordinate-reconstructed); `None` only for receipts scanned before this field was introduced.
 
 **`ProductCreate` / `ProductRead`** — Product enrichment model. `raw_name` validated non-empty. `store` validated against the same supported set.
 
@@ -472,7 +473,7 @@ SQLAlchemy 2.0 engine using `Mapped[]` / `mapped_column()` syntax. Engine create
 
 Three ORM models: `Receipt`, `Product`, `Purchase`.
 
-- **`Receipt`:** `UniqueConstraint("image_path")` — prevents duplicate receipt processing. `cascade="all, delete-orphan"` on purchases relationship. Now includes `raw_text_reconstructed: Mapped[str | None]` (nullable — see DB schema section for migration note).
+- **`Receipt`:** `UniqueConstraint("image_path")` — prevents duplicate receipt processing. `cascade="all, delete-orphan"` on purchases relationship. `ocr_text: Mapped[str | None]` (nullable — see DB schema section for migration note).
 - **`Product`:** `UniqueConstraint("raw_name", "store")`.
 - **`Purchase`:** `ForeignKey("receipts.id", ondelete="CASCADE")`. Relationship back to `Receipt`.
 
@@ -510,10 +511,9 @@ Deskewing is Step 3 of `extract_text_from_image()`: after reading image bytes fr
 ```python
 @dataclass
 class OcrResult:
-    text: str      # coordinate-reconstructed text → fed to parsers
-    raw_text: str  # original full_text_annotation.text → stored in DB
+    text: str  # fully-processed OCR text: deskewed + Vision + coordinate-reconstructed
 ```
-`extract_text_from_image` calls `ocr/layout.py` after the API response and returns both representations. When reconstruction fails (no geometry), `text` falls back to `raw_text` and a WARNING is logged — the interface is always consistent.
+`extract_text_from_image` calls `ocr/layout.py` after the API response. When reconstruction fails (no geometry), `text` falls back to `full_text_annotation.text` directly and a WARNING is logged — the interface is always consistent.
 
 ---
 
@@ -569,7 +569,7 @@ _Y_THRESHOLD_FACTOR: float = 0.2
 
 ### `parsers/base_parser.py` — COMPLETE
 
-Abstract base class. `store: str = ""` class attribute. `__init__` splits `raw_text` into `self.lines`.
+Abstract base class. `store: str = ""` class attribute. `__init__` takes `ocr_text: str`, stores it as `self.ocr_text`, and splits it into `self.lines`.
 
 **Abstract methods** (subclasses must implement):
 - `parse_items() → list[ParsedItem]`
@@ -709,15 +709,15 @@ El Corte Inglés is in the validator's supported store set (`"elcorteingles"`) a
 
 **`ProcessingResult`** — `@dataclass`. Fields: `image_path`, `success`, `purchases_saved`, `error`, `store`, `receipt_date`. Returned by every `process_receipt()` call whether success or failure.
 
-**`detect_store(raw_text) → type[BaseParser] | None`** — scans first 20 lines (uppercased) for any key in `STORE_IDENTIFIERS`. Uses substring match (`in`) not exact equality — store name may appear with extra text on the same line. Returns parser class or `None`.
+**`detect_store(ocr_text) → type[BaseParser] | None`** — scans first 20 lines (uppercased) for any key in `STORE_IDENTIFIERS`. Uses substring match (`in`) not exact equality — store name may appear with extra text on the same line. Returns parser class or `None`.
 
 **`collect_image_paths(inputs) → list[Path]`** — resolves mixed file/folder inputs, filters by `SUPPORTED_EXTENSIONS`, deduplicates via `p.resolve()`. Non-recursive folder scan — receipts are a flat collection.
 
 **`process_receipt(image_path) → ProcessingResult`** — orchestrates the full pipeline. Never raises. All exceptions caught and returned as `ProcessingResult(success=False)`. Steps:
 1. OCR via `extract_text_from_image()` → `OcrResult`
-2. Store detection: `detect_store(ocr_result.text)` — uses the reconstructed text; store identifiers appear in the header where column layout issues don't occur
-3. Parse: `parser_class(ocr_result.text)` — parser always receives `ocr_result.text` (reconstructed). If the date is not found, the pipeline returns `ProcessingResult(success=False)` — there is no fallback date in production.
-4. Assemble `ReceiptCreate` with both `raw_text=ocr_result.raw_text` and `raw_text_reconstructed=ocr_result.text`
+2. Store detection: `detect_store(ocr_result.text)` — scans the first 20 lines for a known store identifier
+3. Parse: `parser_class(ocr_result.text)`. If the date is not found, the pipeline returns `ProcessingResult(success=False)` — there is no fallback date in production.
+4. Assemble `ReceiptCreate` with `ocr_text=ocr_result.text`
 5. Call `save_receipt_with_items()`.
 
 Handles `DuplicateReceiptError` as a named failure mode. Stores `image_path.resolve().as_posix()` for cross-platform path safety.

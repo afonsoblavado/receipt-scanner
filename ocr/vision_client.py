@@ -80,29 +80,32 @@ class OCRError(Exception):
 # ---------------------------------------------------------------------------
 # OcrResult — returned by extract_text_from_image.
 #
-# WHY TWO FIELDS INSTEAD OF JUST A STRING:
-#     After adding coordinate-aware line reconstruction (ocr/layout.py), there
-#     are two distinct versions of the OCR text:
+# WHY A DATACLASS AND NOT A PLAIN STRING:
+#     A dataclass is easier to extend (e.g. add confidence metadata, language
+#     hints, or page-count later) without breaking callers, and provides a
+#     named, self-documenting return type at call sites.
 #
-#       text     — the coordinate-reconstructed string that parsers consume.
-#                  Right-column prices are placed on the same line as their
-#                  left-column quantity expressions, so existing parser regexes
-#                  match them correctly.
+# WHAT IS THE TEXT FIELD:
+#     OcrResult.text is the final, fully-processed string ready for parser
+#     consumption. It goes through the following transformations from raw
+#     image pixels to structured text:
 #
-#       raw_text — the original full_text_annotation.text from Google Vision,
-#                  stored verbatim in the database for debugging and reprocessing.
-#                  Preserving the unmodified Vision output means that if the
-#                  reconstruction ever introduces a bug, the original data is
-#                  still available to re-run reconstruction offline without
-#                  re-scanning the image.
+#       1. Image bytes read from disk.
+#       2. Deskew (ocr/deskew.py)         — corrects tilt/rotation so that
+#                                           Vision receives a straight image.
+#       3. Google Cloud Vision API         — DOCUMENT_TEXT_DETECTION returns
+#          (DOCUMENT_TEXT_DETECTION)         full_text_annotation with per-word
+#                                           bounding boxes.
+#       4. Coordinate reconstruction       — ocr/layout.py re-groups words by
+#          (ocr/layout.py)                   bounding-box Y proximity so that
+#                                           two-column receipt layouts
+#                                           (item name left, price right) are
+#                                           merged onto the same line, which is
+#                                           what parser regexes expect.
 #
-#     When reconstruction falls back (no geometry data), text == raw_text and
-#     both fields carry the same string — the interface is consistent either way.
-#
-# WHY A DATACLASS AND NOT A NAMEDTUPLE:
-#     A dataclass is more readable at call sites (OcrResult(text=..., raw_text=...))
-#     and easier to extend (e.g. add confidence metadata later) without breaking
-#     callers that unpack a namedtuple by position.
+#     If no word geometry is available (step 4 cannot run), text falls back
+#     to full_text_annotation.text unchanged — the interface is consistent
+#     either way.
 # ---------------------------------------------------------------------------
 @dataclass
 class OcrResult:
@@ -110,16 +113,20 @@ class OcrResult:
     The result of OCR processing for a single receipt image.
 
     Attributes:
-        text:     Coordinate-reconstructed text, ready for parser consumption.
-                  Words are re-grouped by bounding box Y proximity so that
-                  two-column receipt layouts (item name left, price right)
-                  are correctly merged onto the same line.
-                  Equals raw_text if no geometry data is available (fallback).
-        raw_text: The original full_text_annotation.text from Google Vision,
-                  stored in the database for debugging and reprocessing.
+        text: Coordinate-reconstructed text, ready for parser consumption.
+              Words are re-grouped by bounding-box Y proximity so that
+              two-column receipt layouts (item name left, price right)
+              are correctly merged onto the same line.
+
+              Transformation pipeline applied before this string is produced:
+                1. Image bytes → deskewed JPEG bytes  (ocr/deskew.py)
+                2. Deskewed bytes → Vision word bounding boxes
+                   (Google Cloud Vision DOCUMENT_TEXT_DETECTION)
+                3. Word boxes → merged lines  (ocr/layout.py)
+
+              Falls back to the raw Vision string if geometry data is absent.
     """
     text: str
-    raw_text: str
 
 
 def extract_text_from_image(image_path: str | Path) -> OcrResult:
@@ -139,9 +146,9 @@ def extract_text_from_image(image_path: str | Path) -> OcrResult:
 
     Returns:
         OcrResult with:
-            text     — coordinate-reconstructed text for parser consumption.
-            raw_text — original full_text_annotation.text for DB storage.
-        If no word geometry is available, text falls back to raw_text.
+            text — coordinate-reconstructed text for parser consumption.
+                   Pipeline: deskew → Vision API → coordinate reconstruction.
+                   Falls back to the raw Vision string if geometry is absent.
 
     Raises:
         OCRError: If the file does not exist, the API call fails, or the
@@ -306,4 +313,4 @@ def extract_text_from_image(image_path: str | Path) -> OcrResult:
         image_path.name,
     )
 
-    return OcrResult(text=reconstructed, raw_text=full_text)
+    return OcrResult(text=reconstructed)

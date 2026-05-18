@@ -11,7 +11,7 @@ WHY AN ABSTRACT BASE CLASS (ABC):
     This is the "Liskov Substitution Principle" (any parser can be swapped in wherever a BaseParser is expected, and the rest of the code won't care).
 
 WHAT BELONGS HERE vs IN SUBCLASSES:
-    - Here: the shared interface (abstract methods), shared utilities (date extraction, price normalisation), and shared state (raw_text, store).
+    - Here: the shared interface (abstract methods), shared utilities (date extraction, price normalisation), and shared state (ocr_text, store).
     - Subclasses: everything specific to a store's receipt format.
 """
 
@@ -43,13 +43,15 @@ class BaseParser(ABC):
     # {"continente", "pingo_doce"}
     store: str = ""
 
-    def __init__(self, raw_text: str):
+    def __init__(self, ocr_text: str):
         """
         Args:
-            raw_text: The full OCR output string from vision_client.py, with '\n' separating lines.
+            ocr_text: The fully-processed OCR string from OcrResult.text —
+                      deskewed, Vision-extracted, and coordinate-reconstructed.
+                      Lines are separated by '\n'.
         """
-        self.raw_text = raw_text
-        self.lines = raw_text.splitlines()  # list of strings, one per OCR line
+        self.ocr_text = ocr_text
+        self.lines = ocr_text.splitlines()  # list of strings, one per OCR line
 
     # ------------------------------------------------------------------
     # Abstract methods — subclasses MUST implement these.
