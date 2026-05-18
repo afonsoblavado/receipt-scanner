@@ -37,6 +37,7 @@ No product name normalisation or categorisation at parse time — categories are
 |---|---|---|
 | Python 3.11+ | Core language | Industry standard |
 | Google Cloud Vision | OCR | Best accuracy for Portuguese receipts, 1000 free/mo |
+| opencv-python | Image preprocessing (deskewing) | Industry standard CV library; corner detection + affine rotation |
 | SQLAlchemy 2.0 | ORM / database layer | Works with SQLite now, PostgreSQL later, zero rewrite |
 | Pydantic 2.x | Data validation & schemas | Industry standard, used in FastAPI etc. |
 | pydantic-settings | Settings management | Replaces python-dotenv, type-safe config loading |
@@ -61,6 +62,8 @@ No product name normalisation or categorisation at parse time — categories are
 Key packages (from `requirements.txt`):
 ```
 google-cloud-vision==3.13.0
+opencv-python==4.13.0
+numpy==2.4.4
 SQLAlchemy==2.0.49
 pydantic==2.13.3
 pydantic-settings==2.14.0
@@ -81,12 +84,14 @@ receipt-scanner/
 ├── requirements.txt
 ├── .env                        (not committed — secrets)
 ├── .gitignore
+├── conftest.py                 (root-level pytest config — registers custom markers)
 ├── batch/
 │   ├── __init__.py
 │   └── processor.py
 ├── config/
 │   ├── google_vision_key.json  (not committed — secrets)
-│   └── settings.py
+│   ├── settings.py
+│   └── deskew_settings.py      (deskew tuning parameters; DESKEW_* env-var overrides)
 ├── data/
 │   └── receipts/               (input images go here)
 ├── database/
@@ -98,7 +103,8 @@ receipt-scanner/
 │   └── schemas.py
 ├── ocr/
 │   ├── __init__.py
-│   ├── layout.py               (coordinate-aware line reconstruction — NEW)
+│   ├── deskew.py               (corner-detection deskewing; see IMAGE PREPROCESSING section)
+│   ├── layout.py               (coordinate-aware line reconstruction)
 │   └── vision_client.py
 ├── parsers/
 │   ├── __init__.py
@@ -109,15 +115,19 @@ receipt-scanner/
 ├── rs/                         (virtual environment — not committed)
 └── tests/
     ├── __init__.py
-    ├── test_layout.py          (13 tests — NEW)
-    ├── test_parsers.py         (75 tests — complete, all passing)
+│   ├── test_deskew.py              (26 tests — all passing)
+│   ├── test_deskew_integration.py  (5 tests — guarded with @pytest.mark.integration)
+│   ├── test_layout.py              (13 tests — all passing)
+│   ├── test_parsers.py             (75 tests — all passing)
     └── fixtures/
-        ├── continente_column_layout.txt   (NEW)
+        ├── continente_column_layout.txt
         ├── continente_example.txt
         └── pingo_doce_example.txt
 ```
 
-Total tests: **88** (all passing). Run with: `rs\Scripts\python.exe -m pytest tests/ -v`
+Total unit tests: **114** (all passing). Run with: `rs\Scripts\python.exe -m pytest tests/ -m "not integration" -v`
+
+5 integration tests guarded with `@pytest.mark.integration` — skipped automatically unless `GOOGLE_APPLICATION_CREDENTIALS` is set, safe for offline CI. Run with: `pytest -m integration -v`
 
 ---
 
@@ -244,6 +254,8 @@ python main.py --enrich
 ```
 Receipt image
      ↓
+Image deskewing              ocr/deskew.py  (called inside vision_client.py, before the API call)
+     ↓  deskewed JPEG bytes (internal — DeskewResult logged at DEBUG, not exposed in OcrResult)
 OCR (Google Vision)          ocr/vision_client.py
      ↓  OcrResult(text, raw_text)
 Layout reconstruction        ocr/layout.py
@@ -259,6 +271,8 @@ SQLAlchemy ORM               database/db.py
 SQLite / PostgreSQL
 ```
 
+**Deskewing integration point:** `extract_text_from_image()` in `vision_client.py` reads the image from disk, deskews it in memory, and sends the corrected JPEG bytes to the Vision API. The public signature of `extract_text_from_image()` is unchanged. `OcrResult` is **not** extended with `DeskewResult` — deskewing is a preprocessing detail fully contained inside `vision_client.py`; tilt measurements are logged at `DEBUG` level via the `ocr.deskew` logger and do not need to cross a layer boundary.
+
 **Key architectural decision — `OcrResult` as OCR output:**
 
 `extract_text_from_image()` returns an `OcrResult` dataclass instead of a bare `str`. This gives callers two distinct text representations from a single API call:
@@ -268,9 +282,123 @@ SQLite / PostgreSQL
 
 When reconstruction falls back (no word geometry), `text == raw_text` and the interface is consistent.
 
+**Key architectural decision — deskewing before OCR, not after:**
+
+Deskewing runs on the raw image bytes before sending to the Vision API. This is intentional: the Vision API's bounding-box geometry (used by `ocr/layout.py`) is more accurate when the receipt is straight. Applying deskewing post-OCR (on the reconstructed text) would not improve bounding-box positions and would require a second API call. Pre-OCR deskewing gives layout reconstruction a better starting point with zero extra API calls.
+
 **Key architectural decision — `ParsedItem` as parser output:**
 
 Parsers return `list[ParsedItem]`, not `list[PurchaseCreate]`. `PurchaseCreate` requires `receipt_id` (DB-generated) and `date`/`store` (receipt-level context the parser cannot know). `ParsedItem` carries only what the parser genuinely knows: `raw_name`, `total_price`, `weight`, `price_unit`. The repository assembles `PurchaseCreate` objects internally after the receipt row is saved and its id is available. This keeps the parser contract honest and `PurchaseCreate` validation strict.
+
+---
+
+---
+
+## IMAGE PREPROCESSING — DESKEWING
+
+> **Status: COMPLETE.** Algorithm validated in `sandbox-ocr-improvement.ipynb` and implemented in `ocr/deskew.py`. Read the notebook for the full experiment, including score comparisons and visualisations.
+
+### Problem
+
+Receipt photos are rarely taken perfectly straight. Even a small clockwise tilt (e.g. +1.7°) misaligns the two-column layout so that item names (left column) and prices (right column) land on slightly different Y pixel rows. This defeats `ocr/layout.py`'s Y-proximity grouping: prices that should land on the same line as their quantity expressions instead end up on a separate line, reducing reconstruction accuracy.
+
+**Validated improvement (pingo_doce_1):** deskewing raised `sequence_similarity` from **0.193 → 0.240** in the sandbox experiments. Production default: `TARGET_TILT = -1.5°`.
+
+### Strategy: TARGET_TILT
+
+Rather than straightening to exactly 0°, all receipts are rotated to a small **negative** target tilt (`TARGET_TILT = -1.5°`). A small negative tilt means item names (left column) sit **slightly above** their prices (right column) in pixel space. This makes their Y midpoints fall reliably within the `_Y_THRESHOLD_FACTOR = 0.2` grouping window, improving reconstruction without requiring any change to `layout.py` itself.
+
+`TARGET_TILT = -1.5°` is the production default. It is a configurable parameter — override via environment variable (`DESKEW_TARGET_TILT`).
+
+### cv2 Sign Convention — Critical
+
+`cv2.getRotationMatrix2D(center, angle, scale)` uses **image coordinates** (Y-axis points DOWN). A **positive** cv2 angle produces a **clockwise** visual rotation. This is the **opposite** of mathematical convention.
+
+**Correct formula:**
+```python
+cv2_angle = target_tilt - measured_tilt
+```
+
+This handles all four scenarios with a single expression:
+
+| measured_tilt | Example | cv2_angle | Effect |
+|---|---|---|---|
+| Positive (CW lean) | +1.684° | −3.684° | Large CCW correction |
+| Zero | 0° | −2.0° | Apply full target directly |
+| Small negative, above target | −0.9° | −1.1° | Small additional CCW |
+| Below target | −2.5° | +0.5° | Small CW correction back to target |
+
+**The original bug (now fixed in sandbox):** a naïve `tilt × 2` formula and incorrect sign caused the rotation to move the receipt *further* from straight rather than correcting it.
+
+### Algorithm
+
+**Input:** JPEG/PNG bytes (passed directly by `vision_client.py`; never a file path)  
+**Output:** `DeskewResult` dataclass with corrected JPEG bytes (memory-only, never written to disk)
+
+```
+1. cv2.imdecode → BGR array (memory-only; accepts bytes, no disk access required)
+2. cv2.cvtColor BGR→GREY → cv2.GaussianBlur(5×5)
+3. cv2.threshold(Otsu) → binary mask
+4. cv2.morphologyEx(CLOSE, kernel=25×25) → fill receipt interior gaps
+5. cv2.morphologyEx(OPEN,  kernel=25×25) → remove background noise
+6. cv2.findContours(RETR_EXTERNAL) → largest contour by area
+7. cv2.approxPolyDP(epsilon=0.02 × arcLength)
+   → if 4 vertices: use directly
+   → else: fallback to cv2.minAreaRect + cv2.boxPoints
+8. Order 4 corners as [TL, TR, BR, BL]:
+     TL = argmin(x + y)
+     BR = argmax(x + y)
+     TR = argmin(x - y) [or argmin(y - x)]
+     BL = argmax(x - y)
+9. left_angle  = degrees(arctan2(BL.x − TL.x,  BL.y − TL.y))   # TL→BL
+   right_angle = degrees(arctan2(BR.x − TR.x,  BR.y − TR.y))   # TR→BR
+   measured_tilt = (left_angle + right_angle) / 2.0
+10. cv2_angle = target_tilt - measured_tilt
+    if abs(cv2_angle) < min_rotation_deg (default 0.05°): no-op, return original
+11. cv2.getRotationMatrix2D(center=(w/2, h/2), angle=cv2_angle, scale=1.0)
+    cv2.warpAffine(INTER_CUBIC, BORDER_CONSTANT, borderValue=(255,255,255))
+12. cv2.imencode(".jpg", corrected_array, [IMWRITE_JPEG_QUALITY, 95]) → bytes
+```
+
+**Graceful fallback:** if step 6 finds no contours, log a `WARNING` and return the original image bytes unchanged (`corners_found = False` in `DeskewResult`). The pipeline continues normally.
+
+### DeskewResult Dataclass
+
+```python
+@dataclass
+class DeskewResult:
+    image_bytes: bytes        # JPEG bytes ready for Vision API; equals input if no-op
+    measured_tilt: float      # degrees; positive = clockwise lean; 0.0 if corners not found
+    cv2_angle_applied: float  # degrees applied; 0.0 if below threshold or corners not found
+    target_tilt: float        # the TARGET_TILT value that was used
+    corners_found: bool       # False triggers graceful fallback to original image
+```
+
+### Configuration (`config/deskew_settings.py`)
+
+```python
+class DeskewSettings(BaseSettings):
+    target_tilt: float = -1.5       # degrees; negative = item name slightly above price
+    morph_kernel_size: int = 25     # morphological close/open kernel side length
+    poly_epsilon: float = 0.02      # approxPolyDP epsilon as fraction of arc length
+    min_rotation_deg: float = 0.05  # skip rotation if |cv2_angle| < this
+    jpeg_quality: int = 95          # JPEG re-encoding quality for the corrected image
+```
+
+All parameters overridable via environment variables. Each parameter must be documented with its valid range and the consequences of setting it too high or too low.
+
+### Logging
+
+All deskewing log output at `DEBUG` level using `logging.getLogger(__name__)`. Required log lines:
+
+```
+[deskew] image=...  measured_tilt=+X.XXX°  cv2_angle=+X.XXX°  target=+X.XXX°
+[deskew] Corner detection failed for '...' — using original image  (WARNING)
+```
+
+### Module Location
+
+`ocr/deskew.py` (Option A). Deskewing is an OCR pre-processing concern whose sole consumer is `vision_client.py`. The YAGNI principle applies to the alternative `preprocessing/` package — no non-OCR consumers exist or are planned. Placing it alongside `ocr/layout.py` keeps all steps that turn an image into reliable text self-contained within the `ocr/` package. Full reasoning is documented in the module docstring.
 
 ---
 
@@ -289,9 +417,36 @@ Parsers return `list[ParsedItem]`, not `list[PurchaseCreate]`. `PurchaseCreate` 
 
 ## FILES — STATUS AND DESCRIPTION
 
+### `conftest.py` — ROOT-LEVEL PYTEST CONFIGURATION
+
+Registers custom pytest markers via `pytest_configure()`. Lives at the project root (not inside `tests/`) so every test directory inherits the configuration automatically, including future subdirectories (`tests/e2e/`, `tests/batch/`, etc.). Chosen over `pytest.ini` / `setup.cfg` because `conftest.py` can also hold shared fixtures as the suite grows — one file handles both concerns.
+
+Currently registers one marker:
+- `integration` — marks tests that require external services (Vision API, real receipt images). Deselect with `pytest -m "not integration"`.
+
+---
+
 ### `config/settings.py` — COMPLETE
 
 Uses `pydantic-settings BaseSettings`. Reads from `.env` automatically using `PROJECT_ROOT`-relative path (works from any working directory). No default fallback values — missing keys raise a clear error on startup. Singleton pattern: `settings = Settings()` instantiated once at import, used everywhere. Fields: `google_application_credentials`, `database_url`, `env`.
+
+---
+
+### `config/deskew_settings.py` — COMPLETE
+
+Dedicated `pydantic-settings` configuration for the deskewing algorithm. Kept separate from `config/settings.py` (single-responsibility: database/credential settings and image-processing tuning knobs are unrelated concerns). All parameters overridable via `DESKEW_*` environment variables in `.env`.
+
+Singleton: `deskew_settings = DeskewSettings()` instantiated once at module level; imported by `ocr/deskew.py` and `ocr/vision_client.py`.
+
+Fields (all have documented valid ranges in the source):
+
+| Parameter | Default | Purpose |
+|---|---|---|
+| `target_tilt` | `-1.5` | Desired final tilt in degrees; negative biases item names slightly above prices |
+| `morph_kernel_size` | `25` | Morphological close/open kernel side length (pixels) |
+| `poly_epsilon` | `0.02` | `approxPolyDP` epsilon as fraction of contour arc length |
+| `min_rotation_deg` | `0.05` | Skip rotation if `|cv2_angle|` is below this threshold |
+| `jpeg_quality` | `95` | JPEG quality for the re-encoded corrected image |
 
 ---
 
@@ -349,6 +504,8 @@ All database operations live here. No other file touches the database directly.
 
 Wraps Google Cloud Vision API. `extract_text_from_image(image_path) → OcrResult`. Uses `DOCUMENT_TEXT_DETECTION` (optimised for dense structured text). Raises `OCRError` (custom exception) for: file not found, API error, response-embedded error, empty OCR output. Google credentials loaded automatically via `GOOGLE_APPLICATION_CREDENTIALS` env var (Application Default Credentials pattern). Client initialised inside the function, not at module level — no credentials check on import.
 
+Deskewing is Step 3 of `extract_text_from_image()`: after reading image bytes from disk and before building the Vision API request, `deskew_image()` is called with the global `deskew_settings` singleton and the corrected bytes replace the original. `DeskewResult` is not part of the return value — tilt metadata is logged at `DEBUG` level only. If `deskew_image()` fails for any reason, it returns the original bytes unchanged and logs a `WARNING`; the Vision API call proceeds normally.
+
 **`OcrResult` dataclass** (defined in this module):
 ```python
 @dataclass
@@ -360,7 +517,29 @@ class OcrResult:
 
 ---
 
-### `ocr/layout.py` — COMPLETE (NEW)
+### `ocr/layout.py` — COMPLETE
+
+---
+
+### `ocr/deskew.py` — COMPLETE
+
+Single responsibility: given JPEG/PNG bytes, rotate the receipt to `target_tilt` and return corrected bytes. Knows nothing about the Vision API, parsers, or database. Public interface is one function plus the `DeskewResult` dataclass.
+
+**`DeskewResult` dataclass:**
+
+| Field | Type | Notes |
+|---|---|---|
+| `image_bytes` | `bytes` | Corrected JPEG bytes; equals input if no-op or fallback |
+| `measured_tilt` | `float` | Degrees; positive = clockwise lean; `0.0` if corners not found |
+| `cv2_angle_applied` | `float` | Degrees applied by `warpAffine`; `0.0` if below threshold or fallback |
+| `target_tilt` | `float` | The `target_tilt` setting that was active |
+| `corners_found` | `bool` | `False` triggers graceful fallback to original bytes |
+
+**`deskew_image(image_bytes, settings, *, source_label="") → DeskewResult`** — the only public function. Never raises. All exceptions caught internally; on failure a `WARNING` is logged and the original bytes are returned unchanged.
+
+**Private helpers:** `_preprocess()`, `_find_receipt_corners()`, `_measure_tilt()`.
+
+**Sign convention:** `cv2_angle = target_tilt − measured_tilt`. A positive cv2 angle rotates clockwise (Y-axis down in image coordinates). Documented and validated in `sandbox-ocr-improvement.ipynb`; its absence was the root bug in the original prototype.
 
 Coordinate-aware line reconstruction for Google Cloud Vision output.
 
@@ -587,7 +766,41 @@ Imports: `init_db`, `get_all_purchases`, `propagate_product_enrichment`, `proces
 
 ---
 
-### `tests/test_layout.py` — COMPLETE (NEW)
+### `tests/test_layout.py` — COMPLETE
+
+---
+
+### `tests/test_deskew.py` — COMPLETE
+
+26 unit tests for `ocr/deskew.py`. All passing. Run with: `pytest tests/test_deskew.py -v`
+
+Uses synthetic images generated with `numpy` + `cv2.imencode` — no real receipt photographs required. A rotating helper (`_make_rect_image_bytes(tilt_deg)`) creates a white rectangle on a dark background at a controlled angle, giving deterministic inputs for angle assertion.
+
+**Test classes:**
+
+**`TestDeskewSignConventionAndFormula`** (9 tests): straight receipt (`measured ≈ 0°`), CW-leaning receipt (`measured ≈ +1.684°` → negative cv2 angle), CCW-leaning receipt (`measured ≈ −0.9°`), custom `target_tilt`. Key invariant verified with floating-point equality: `cv2_angle_applied == target_tilt − measured_tilt`.
+
+**`TestDeskewNoOp`** (3 tests): uses `min_rotation_deg=5.0°` to make the no-op threshold trigger reliably; verifies `cv2_angle_applied == 0.0` and output bytes are identical to input.
+
+**`TestDeskewGracefulDegradation`** (6 tests): solid-black image (no contours → `corners_found=False`), `caplog` assertion for `WARNING` log line, corrupted bytes (`NameError` on imdecode). Verifies no exception is raised in all cases.
+
+**`TestDeskewContourFallback`** (3 tests): `poly_epsilon=0.001` on a JPEG-compressed rectangle forces `approxPolyDP` to produce many vertices → `minAreaRect` fallback; verifies no exception and plausible tilt measurement.
+
+**`TestDeskewResultMetadata`** (5 tests): `target_tilt` field in result, `corners_found` semantics, `cv2_angle_applied` non-zero when rotation executed.
+
+**Test infrastructure:** `_make_rect_image_bytes(tilt_deg)`, `_make_solid_image_bytes(intensity)`, `_test_settings(**overrides)` helpers. `morph_kernel_size=7` used in tests (smaller kernel for clean synthetic images vs. production value of 25).
+
+---
+
+### `tests/test_deskew_integration.py` — COMPLETE
+
+5 integration tests using real receipt images and the live Vision API. All guarded with `@pytest.mark.integration` and skipped automatically when `GOOGLE_APPLICATION_CREDENTIALS` is not set.
+
+**`TestDeskewResultOnRealReceipts`** (3 tests): `corners_found=True` and `|measured_tilt| ≤ 10°` for `pingo-doce-receipt-example.jpg` and `continente-receipt-example.jpg`.
+
+**`TestDeskewOCRQuality`** (2 tests): for each receipt, sends both original bytes and deskewed bytes directly to the Vision API (bypassing the pipeline), scores both against known-good reference text using `SequenceMatcher` (same metric as `sandbox-ocr-improvement.ipynb`), asserts `deskewed_score >= original_score`.
+
+Reference texts (`_EXPECTED_PINGO_DOCE_1`, `_EXPECTED_CONTINENTE_1`) are copied verbatim from the sandbox notebook Cell 3.
 
 13 tests for `ocr/layout.py`. All passing.
 
@@ -639,4 +852,3 @@ Parser output: 33 individual units across 10 distinct products.
 |---|---|
 | `parsers/lidl_parser.py` | Deliberately deferred — file exists but empty |
 | `parsers/elcorteingles_parser.py` | Deliberately deferred — file does not exist yet |
-| Any other test files | Not created |

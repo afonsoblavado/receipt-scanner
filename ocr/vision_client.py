@@ -45,6 +45,8 @@ from pathlib import Path
 from google.cloud import vision
 from google.api_core.exceptions import GoogleAPIError
 
+from config.deskew_settings import deskew_settings
+from ocr.deskew import deskew_image
 from ocr.layout import reconstruct_lines_from_annotation
 
 # ---------------------------------------------------------------------------
@@ -183,7 +185,40 @@ def extract_text_from_image(image_path: str | Path) -> OcrResult:
         raise OCRError(f"Could not read image file '{image_path}': {exc}") from exc
 
     # ------------------------------------------------------------------
-    # Step 3: Initialise the Vision client and build the request.
+    # Step 3: Deskew the image before sending it to the Vision API.
+    #
+    # WHY HERE (AFTER READING BYTES, BEFORE BUILDING THE API REQUEST):
+    #     Deskewing is a pre-processing step whose output replaces the raw
+    #     bytes for every subsequent operation.  Performing it here keeps
+    #     vision_client.py as the single place that decides what bytes the
+    #     Vision API receives, and keeps ocr/deskew.py unaware of the API.
+    #
+    # FAILURE HANDLING:
+    #     deskew_image() never raises — it always returns a DeskewResult.
+    #     If corner detection fails or any internal error occurs, it logs a
+    #     WARNING and returns the original image_bytes unchanged, so the
+    #     Vision API call proceeds on the un-deskewed original.  This
+    #     graceful degradation is intentional: a blurry or edge-case image
+    #     should still attempt OCR rather than failing the whole pipeline.
+    #
+    # WHY OcrResult DOES NOT CARRY DeskewResult METADATA:
+    #     OcrResult's contract is text-only: it represents what Vision
+    #     extracted, not how the image was preprocessed.  Embedding deskew
+    #     metadata in OcrResult would propagate a preprocessing detail through
+    #     every downstream layer (processor.py, parsers, database) even though
+    #     none of them need it.  The DEBUG log line emitted by deskew_image()
+    #     already captures the tilt measurements for debugging.  If deskewing
+    #     statistics are ever needed at the application level (e.g. for a
+    #     quality-control dashboard), the correct mechanism is a dedicated
+    #     database column — not piggybacking on the text-extraction result.
+    # ------------------------------------------------------------------
+    deskew_result = deskew_image(
+        image_bytes, deskew_settings, source_label=image_path.name
+    )
+    image_bytes = deskew_result.image_bytes
+
+    # ------------------------------------------------------------------
+    # Step 4: Initialise the Vision client and build the request.
     # WHY: The client is created inside the function, not at module level.
     # This means credentials are only loaded when OCR is actually needed useful during testing when we want to import the module without triggering a credentials check.
     #
@@ -197,7 +232,7 @@ def extract_text_from_image(image_path: str | Path) -> OcrResult:
         raise OCRError(f"Failed to initialise Google Vision client: {exc}") from exc
 
     # ------------------------------------------------------------------
-    # Step 4: Call the API using DOCUMENT_TEXT_DETECTION.
+    # Step 5: Call the API using DOCUMENT_TEXT_DETECTION.
     # WHY: See module docstring for the reasoning behind this feature choice.
     # We log at INFO level before and after so the terminal output clearly shows that the API call happened and how long it took
     # (indirectly, by seeing the two log lines appear in sequence).
@@ -212,7 +247,7 @@ def extract_text_from_image(image_path: str | Path) -> OcrResult:
         raise OCRError(f"Google Cloud Vision API call failed: {exc}") from exc
 
     # ------------------------------------------------------------------
-    # Step 5: Check for API-level errors returned inside the response.
+    # Step 6: Check for API-level errors returned inside the response.
     # WHY: The Vision API can return HTTP 200 with an error embedded in the response body (e.g. billing not enabled, feature not available).
     # We must check response.error explicitly (a non-empty error.message means something went wrong even if no exception was raised).
     # ------------------------------------------------------------------
@@ -222,7 +257,7 @@ def extract_text_from_image(image_path: str | Path) -> OcrResult:
         )
 
     # ------------------------------------------------------------------
-    # Step 6: Extract the full text annotation.
+    # Step 7: Extract the full text annotation.
     # WHY: full_text_annotation.text is the single string we want (the entire page's text with newlines).
     # If it's missing or empty, there was nothing to read in the image (blank image, wrong file, etc.).
     # We fail loudly here rather than returning empty so the caller knows immediately that this image produced no usable data.
@@ -236,7 +271,7 @@ def extract_text_from_image(image_path: str | Path) -> OcrResult:
         )
 
     # ------------------------------------------------------------------
-    # Step 6: Coordinate-aware line reconstruction.
+    # Step 8: Coordinate-aware line reconstruction.
     # WHY: full_text_annotation.text is Vision's auto-merged string.  For
     # two-column receipt layouts (item name left, price right), Vision
     # occasionally places a right-column total on the next text line instead

@@ -22,4 +22,12 @@ data/*.db
 
 # OS
 .DS_Store
-Thumbs.db
+Thumbs.db~
+
+# Vision API cache
+data\receipts\.annotation_cache\*.pkl
+
+# Receipt Images
+data\receipts\*.jpg
+data\receipts\*.jpeg
+data\receipts\*.png
