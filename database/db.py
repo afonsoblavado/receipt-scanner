@@ -225,6 +225,7 @@ class Product(Base):
     store: Mapped[str] = mapped_column(String, nullable=False)
     pretty_name: Mapped[str | None] = mapped_column(String, nullable=True)
     category: Mapped[str | None] = mapped_column(String, nullable=True)
+    weight: Mapped[float | None] = mapped_column(Float, nullable=True)    # kg per unit — filled manually; used by --enrich to populate purchase.weight and compute price_unit
 
     # Nutrition — per 100g
     energy_kcal: Mapped[float | None] = mapped_column(Float, nullable=True)

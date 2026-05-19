@@ -442,6 +442,7 @@ class ContinenteParser(BaseParser):
                     total_price=total_price,
                     weight=weight,
                     price_unit=price_unit,
+                    weight_from_name=False,  # weight is a till measurement (decimal kg from receipt line)
                 )
             ]
         else:
@@ -476,6 +477,7 @@ class ContinenteParser(BaseParser):
                     total_price=unit_price,   # one unit costs unit_price
                     weight=weight,
                     price_unit=price_unit,
+                    weight_from_name=weight is not None,  # weight extracted from product name token (e.g. '70G')
                 )
                 for _ in range(quantity)
             ]
@@ -545,6 +547,7 @@ class ContinenteParser(BaseParser):
                     total_price=per_unit_price,
                     weight=weight,
                     price_unit=price_unit,
+                    weight_from_name=weight is not None,  # weight from NxWG token in product name
                 )
                 for _ in range(quantity)
             ]
@@ -564,6 +567,7 @@ class ContinenteParser(BaseParser):
                 total_price=total_price,
                 weight=weight,
                 price_unit=price_unit,
+                weight_from_name=weight is not None,  # weight extracted from standalone token in product name
             )
         ]
 

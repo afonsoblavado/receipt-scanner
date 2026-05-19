@@ -106,14 +106,23 @@ class ParsedItem(BaseModel):
     ------
     raw_name    : product name exactly as captured by the parser (already cleaned)
     total_price : price for ONE individual unit, in euros (already split for bundles)
-    weight      : per-unit weight in kg, if available (else None)
-    price_unit  : euros per kg, if available (else None)
+    weight           : per-unit weight in kg, if available (else None)
+    price_unit       : euros per kg, if available (else None)
+    weight_from_name : True when weight was extracted from a token embedded in the
+                       product name (e.g. '400G' in 'COGUMELOS LAMINADOS 400G').
+                       These are canonical per-unit package weights — fixed per
+                       product, not per purchase. The repository uses this flag to
+                       auto-populate products.weight at receipt processing time.
+                       False when weight came from a till measurement on the receipt
+                       qty/price line (e.g. CLEMENTINA 1,015 × 2,49), from a NU-only
+                       token (quantity but no weight), or when there is no weight at all.
     """
 
     raw_name: str
     total_price: float
     weight: float | None = None
     price_unit: float | None = None
+    weight_from_name: bool = False
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -215,6 +224,7 @@ class ProductCreate(BaseModel):
     store: str
     pretty_name: str | None = None
     category: str | None = None
+    weight: float | None = None     # kg per unit — filled manually; used by --enrich to populate purchase.weight and compute price_unit
 
     # Nutrition — all optional, per 100g
     energy_kcal: float | None = None

@@ -73,6 +73,7 @@ the code calling the repository simpler: one call, one outcome.
 
 import logging
 from contextlib import contextmanager
+from decimal import Decimal, ROUND_HALF_UP
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -251,11 +252,29 @@ def save_receipt_with_items(
             # Ensure the products table has an entry for this (raw_name, store)
             # pair. The Product object is in THIS session, so attribute
             # access remains safe (no DetachedInstanceError trap).
-            _get_or_create_product(
+            product = _get_or_create_product(
                 session,
                 raw_name=item.raw_name,
                 store=receipt.store,
             )
+
+            # Auto-populate products.weight from the canonical per-unit weight
+            # extracted from the product name (e.g. "400G" in "COGUMELOS CNT LAMINADOS 400G"
+            # → 0.4 kg). Only fills if NULL — never overwrites a value already set
+            # manually or populated by a previous receipt run (idempotent).
+            #
+            # Weight from a till measurement (e.g. CLEMENTINA 1.015 kg) is flagged
+            # weight_from_name=False by the parser and intentionally excluded here:
+            # that weight is per-purchase and variable, not a canonical package attribute
+            # that belongs on the product row.
+            if item.weight_from_name and item.weight is not None and product.weight is None:
+                product.weight = item.weight
+                logger.debug(
+                    "Auto-populated products.weight for raw_name='%s', store='%s': %.4f kg",
+                    item.raw_name,
+                    receipt.store,
+                    item.weight,
+                )
 
             # Assemble the persisted PurchaseCreate. This is where context
             # fields (receipt_id, date, store) are attached \u2014 they all
@@ -458,6 +477,33 @@ def propagate_product_enrichment() -> int:
                 if purchase.category == "uncategorised" and product.category is not None:
                     purchase.category = product.category
                     changed = True
+
+                # Fill weight if NULL in purchase but available in product.
+                # Never overwrite a weight that was already parsed from the receipt OCR —
+                # the actual weighed amount is more accurate than the canonical package weight
+                # for variable-weight items (e.g. fresh produce sold by kg at the till).
+                if purchase.weight is None and product.weight is not None:
+                    purchase.weight = product.weight
+                    changed = True
+
+                # Compute price_unit whenever it is NULL and weight is now available.
+                # This is intentionally defensive: it fires whether weight was just filled
+                # above from the product table, or was already present from the OCR parser
+                # but price_unit was somehow left unset.
+                # Uses the same Decimal/ROUND_HALF_UP strategy as PurchaseCreate.round_price_unit()
+                # and BaseParser.compute_price_unit() — the three must stay consistent.
+                if purchase.price_unit is None and purchase.weight is not None:
+                    if purchase.weight != 0:
+                        raw = purchase.total_price / purchase.weight
+                        purchase.price_unit = float(
+                            Decimal(str(raw)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                        )
+                        changed = True
+                    else:
+                        logger.warning(
+                            f"Skipping price_unit computation for purchase id={purchase.id}: "
+                            f"weight is 0 (would cause division by zero)."
+                        )
 
                 # Fill each nutrition field if NULL in purchase but available in product
                 for field in nutrition_fields:

@@ -946,3 +946,182 @@ class TestContinenteColumnLayout:
         """All raw_names must be uppercase for consistent product table lookups."""
         assert all(item.raw_name == item.raw_name.upper() for item in column_layout_items)
 
+
+# ─────────────────────────────────────────────────────────────────────────────
+# TestWeightFromName
+#
+# Verifies that ParsedItem.weight_from_name is set correctly across all item
+# patterns in both parsers.
+#
+# Business rule:
+#   weight_from_name=True  → weight was extracted from a token embedded in
+#                            the product name (e.g. "400G", "1KG", NxWG "4X160G").
+#                            These are canonical per-unit package weights — fixed
+#                            per product, not per purchase. The repository uses
+#                            this flag to auto-populate products.weight at receipt
+#                            processing time so that --enrich can later derive
+#                            purchase.price_unit for items where the weight was
+#                            absent at parse time.
+#
+#   weight_from_name=False → weight came from a till measurement on the receipt
+#                            qty/price line (e.g. CLEMENTINA 1,015 × 2,49 — the
+#                            actual weighed amount at the till, variable per purchase),
+#                            from a NU-only token (quantity, no weight), or the item
+#                            had no weight information at all.
+#
+# WHY A SEPARATE TEST CLASS:
+#   weight_from_name is a cross-cutting invariant across both parsers and all
+#   item patterns. A dedicated class makes the contract immediately visible and
+#   easy to extend when new store parsers or item formats are added.
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestWeightFromName:
+    """
+    Tests that ParsedItem.weight_from_name is True exactly when weight was
+    extracted from a token in the product name, and False in all other cases.
+    """
+
+    # ── Continente: weight_from_name = True ──────────────────────────────────
+
+    def test_continente_nxwg_weight_is_from_name(self, continente_items):
+        """
+        PIPOCAS P/MICRO.SALG. CNT — NxWG token '3*90G' in name.
+        Weight is the per-unit package weight embedded in the name → canonical.
+        All 3 rows must have weight_from_name=True.
+        """
+        rows = _by_name(continente_items, "PIPOCAS P/MICRO.SALG. CNT")
+        assert all(item.weight_from_name is True for item in rows)
+
+    def test_continente_standalone_weight_in_name_is_from_name(self, continente_items):
+        """
+        MIST PAN MONODOSE WAYUP — standalone '50G' token in name → canonical.
+        """
+        rows = _by_name(continente_items, "MIST PAN MONODOSE WAYUP")
+        assert len(rows) == 1
+        assert rows[0].weight_from_name is True
+
+    def test_continente_price_on_next_line_weight_in_name_is_from_name(self, continente_items):
+        """
+        MANTG AMEND CRE WAYUP — '1KG' token in name, price on next OCR line → canonical.
+        """
+        rows = _by_name(continente_items, "MANTG AMEND CRE WAYUP")
+        assert len(rows) == 1
+        assert rows[0].weight_from_name is True
+
+    # ── Continente: weight_from_name = False (till measurement) ──────────────
+
+    def test_continente_till_weight_full_form_is_not_from_name(self, continente_items):
+        """
+        PIMENTO VERDE CNT KG — decimal weight from qty line ('0,270 X 3,49 0,94').
+        The 0.270 kg is the actual weighed amount at the till.
+        weight_from_name must be False.
+        """
+        rows = _by_name(continente_items, "PIMENTO VERDE CNT KG")
+        assert len(rows) == 1
+        assert rows[0].weight_from_name is False
+
+    def test_continente_till_weight_short_form_is_not_from_name(self, continente_items):
+        """
+        CLEMENTINA ORRI KG — decimal weight from a short qty line + 3rd-line total.
+        Till measurement; weight_from_name must be False.
+        """
+        rows = _by_name(continente_items, "CLEMENTINA ORRI KG")
+        assert len(rows) == 1
+        assert rows[0].weight_from_name is False
+
+    # ── Continente: weight_from_name = False (no weight) ─────────────────────
+
+    def test_continente_no_weight_item_is_not_from_name(self, continente_items):
+        """
+        SNACK BAT OND C/SAL FORNO LAY S — no weight token anywhere.
+        weight is None; weight_from_name must be False.
+        """
+        rows = _by_name(continente_items, "SNACK BAT OND C/SAL FORNO LAY S")
+        assert len(rows) == 1
+        assert rows[0].weight is None
+        assert rows[0].weight_from_name is False
+
+    # ── Pingo Doce: weight_from_name = True ──────────────────────────────────
+
+    def test_pingo_doce_standalone_weight_in_name_is_from_name(self, pingo_doce_items):
+        """
+        MOUSSE CHOC.PD — standalone '150G' token in name → canonical.
+        """
+        rows = _by_name(pingo_doce_items, "MOUSSE CHOC.PD")
+        assert len(rows) == 1
+        assert rows[0].weight_from_name is True
+
+    def test_pingo_doce_weight_glued_to_brand_suffix_is_from_name(self, pingo_doce_items):
+        """
+        MIST VEG SALT PD — weight token '400G' glued to brand code 'PD400G' in name → canonical.
+        """
+        rows = _by_name(pingo_doce_items, "MIST VEG SALT PD")
+        assert len(rows) == 1
+        assert rows[0].weight_from_name is True
+
+    def test_pingo_doce_nxwg_weight_is_from_name(self, pingo_doce_items):
+        """
+        IG 00% MO&B PD — NxWG token '4X170GPD' in name → canonical.
+        All 4 rows must have weight_from_name=True.
+        """
+        rows = _by_name(pingo_doce_items, "IG 00% MO&B PD")
+        assert all(item.weight_from_name is True for item in rows)
+
+    def test_pingo_doce_standalone_weight_with_next_line_price_is_from_name(self, pingo_doce_items):
+        """
+        IG LQ MA ME/L PD — standalone '170G' token in name (not NxWG), price on next line → canonical.
+        """
+        rows = _by_name(pingo_doce_items, "IG LQ MA ME/L PD")
+        assert len(rows) == 1
+        assert rows[0].weight_from_name is True
+
+    # ── Pingo Doce: weight_from_name = False (till measurement) ──────────────
+
+    def test_pingo_doce_inline_till_weight_is_not_from_name(self, pingo_doce_items):
+        """
+        FRANGO PEITO ATP PD — decimal weight from inline qty block ('0,746 X 6,59 4,92').
+        Actual weighed amount at the till; weight_from_name must be False.
+        """
+        rows = _by_name(pingo_doce_items, "FRANGO PEITO ATP PD")
+        assert len(rows) == 1
+        assert rows[0].weight_from_name is False
+
+    def test_pingo_doce_short_qty_till_weight_is_not_from_name(self, pingo_doce_items):
+        """
+        MANGA MATURADA — decimal weight from short qty line + 3rd-line total.
+        Till measurement; weight_from_name must be False.
+        """
+        rows = _by_name(pingo_doce_items, "MANGA MATURADA")
+        assert len(rows) == 1
+        assert rows[0].weight_from_name is False
+
+    # ── Pingo Doce: weight_from_name = False (NU only or no weight) ──────────
+
+    def test_pingo_doce_nu_only_item_is_not_from_name(self, pingo_doce_items):
+        """
+        CAPS BUONDI DESC — NU token '10U' gives quantity only, no weight.
+        weight is None; weight_from_name must be False.
+        """
+        rows = _by_name(pingo_doce_items, "CAPS BUONDI DESC")
+        assert rows[0].weight is None
+        assert rows[0].weight_from_name is False
+
+    def test_pingo_doce_no_weight_item_is_not_from_name(self, pingo_doce_items):
+        """
+        MANDARIN TANG 750 — '750' has no unit suffix, not a weight token.
+        weight is None; weight_from_name must be False.
+        """
+        rows = _by_name(pingo_doce_items, "MANDARIN TANG 750")
+        assert len(rows) == 1
+        assert rows[0].weight is None
+        assert rows[0].weight_from_name is False
+
+    def test_pingo_doce_nu_with_qty_is_not_from_name(self, pingo_doce_items):
+        """
+        OVO M/L AR LIV PD — NU × integer qty ('6U 2 X 2,09 6,27'), no weight token.
+        weight is None; weight_from_name must be False.
+        """
+        rows = _by_name(pingo_doce_items, "OVO M/L AR LIV PD")
+        assert rows[0].weight is None
+        assert rows[0].weight_from_name is False
+

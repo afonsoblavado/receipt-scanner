@@ -118,14 +118,14 @@ receipt-scanner/
 │   ├── test_deskew.py              (26 tests — all passing)
 │   ├── test_deskew_integration.py  (5 tests — guarded with @pytest.mark.integration)
 │   ├── test_layout.py              (13 tests — all passing)
-│   ├── test_parsers.py             (75 tests — all passing)
+│   ├── test_parsers.py             (90 tests — all passing)
     └── fixtures/
         ├── continente_column_layout.txt
         ├── continente_example.txt
         └── pingo_doce_example.txt
 ```
 
-Total unit tests: **114** (all passing). Run with: `rs\Scripts\python.exe -m pytest tests/ -m "not integration" -v`
+Total unit tests: **129** (all passing). Run with: `rs\Scripts\python.exe -m pytest tests/ -m "not integration" -v`
 
 5 integration tests guarded with `@pytest.mark.integration` — skipped automatically unless `GOOGLE_APPLICATION_CREDENTIALS` is set, safe for offline CI. Run with: `pytest -m integration -v`
 
@@ -169,6 +169,7 @@ Manual enrichment lookup table. One row per unique `(raw_name, store)` combinati
 | store | TEXT | NOT NULL (lowercase) |
 | pretty_name | TEXT | NULL |
 | category | TEXT | NULL |
+| weight | REAL | NULL (kg per unit — auto-populated at receipt processing time when the weight token is embedded in the product name, e.g. `400G`; fillable manually otherwise. Used by `propagate_product_enrichment()` to derive `purchases.weight` and `purchases.price_unit` for purchases where the weight was absent at parse time) |
 | energy_kcal | REAL | NULL (per 100g) |
 | fat | REAL | NULL (per 100g) |
 | saturated_fat | REAL | NULL (per 100g) |
@@ -180,6 +181,11 @@ Manual enrichment lookup table. One row per unique `(raw_name, store)` combinati
 | created_at | TIMESTAMP | NOT NULL |
 
 UNIQUE CONSTRAINT: `(raw_name, store)`
+
+**Migration note:** if upgrading an existing database, run:
+```sql
+ALTER TABLE products ADD COLUMN weight REAL;
+```
 
 ### TABLE: purchases
 
@@ -455,7 +461,9 @@ Fields (all have documented valid ranges in the source):
 
 Seven Pydantic models:
 
-**`ParsedItem`** — Intermediate type produced by parsers and consumed by the repository. Contains only item-level facts: `raw_name`, `total_price`, `weight`, `price_unit`. No `receipt_id`, `date`, or `store`. This is the parser-to-repository contract.
+**`ParsedItem`** — Intermediate type produced by parsers and consumed by the repository. Contains only item-level facts: `raw_name`, `total_price`, `weight`, `price_unit`, `weight_from_name`. No `receipt_id`, `date`, or `store`. This is the parser-to-repository contract.
+
+`weight_from_name: bool` — `True` when `weight` was extracted from a token embedded in the product name (e.g. `400G`, `1KG`, NxWG `4X160G`). These are canonical per-unit package weights. The repository uses this flag to auto-populate `products.weight` at receipt processing time (only if currently `NULL`). `False` for till measurements (decimal kg from the receipt qty/price line, e.g. CLEMENTINA 1.015 kg), NU-only tokens, or items with no weight.
 
 **`ReceiptCreate` / `ReceiptRead`** — Receipt metadata. `store` validator normalises to lowercase and enforces the supported set: `{"continente", "pingo_doce", "lidl", "elcorteingles"}`. `image_path` validator rejects empty strings. `ocr_text: str | None = None` — stores the fully-processed OCR string (deskewed + Vision + coordinate-reconstructed); `None` only for receipts scanned before this field was introduced.
 
@@ -491,7 +499,7 @@ All database operations live here. No other file touches the database directly.
 
 **`get_session()`** — `@contextmanager`. Commits on success, rolls back on exception, always closes. Private to this module.
 
-**`save_receipt_with_items(receipt: ReceiptCreate, items: list[ParsedItem]) → tuple[int, int]`** — the only public write entry point. Single atomic transaction: duplicate guard → insert receipt (flush for id) → for each `ParsedItem`, get-or-create product, assemble `PurchaseCreate`, build ORM row → bulk insert all purchases → commit. Returns `(receipt_id, purchases_saved)`. Enrichment fields are never copied at insert time — all enrichment is the exclusive responsibility of `propagate_product_enrichment()`.
+**`save_receipt_with_items(receipt: ReceiptCreate, items: list[ParsedItem]) → tuple[int, int]`** — the only public write entry point. Single atomic transaction: duplicate guard → insert receipt (flush for id) → for each `ParsedItem`, get-or-create product, assemble `PurchaseCreate`, build ORM row → bulk insert all purchases → commit. Returns `(receipt_id, purchases_saved)`. At insert time, `products.weight` is auto-populated if `item.weight_from_name=True` and the product's weight is currently `NULL` (weight embedded in product name, e.g. `400G` → canonical package weight). All other enrichment fields remain the exclusive responsibility of `propagate_product_enrichment()`.
 
 **`_get_or_create_product(session, raw_name, store) → Product`** — private helper. Accepts the active session (no nested sessions, no `DetachedInstanceError`). Inserts bare product row on first encounter.
 
@@ -742,7 +750,7 @@ Imports: `init_db`, `get_all_purchases`, `propagate_product_enrichment`, `proces
 
 ### `tests/test_parsers.py` — COMPLETE
 
-75 tests across 4 classes. All passing. Run with: `pytest tests/test_parsers.py -v`
+90 tests across 5 classes. All passing. Run with: `pytest tests/test_parsers.py -v`
 
 **Test strategy:**
 - Store-specific parsers tested exclusively through their two public methods (`parse_date()`, `parse_items()`). Private helpers not called directly — covered implicitly.
@@ -763,6 +771,8 @@ Imports: `init_db`, `get_all_purchases`, `propagate_product_enrichment`, `proces
 **`TestPingoDoceParser`** (22 tests): Date extraction — `DD/MM/YYYY` (1) + `YYYY-MM-DD` ISO format (1) + no-date ValueError (1), item count (1), Format B inline price+weight (1), Format B no weight (1), Format B weight glued to brand code (1), Format C NU token (3), Format A inline qty block (1), Format D short qty + third-line total (1), Format C no weight (1), NxWG no trailing boundary (2), Format C weight in name (1), NU × integer qty (2), discount skip (1), category skip (1), uppercase guarantee (1), empty section → `[]` (1).
 
 **`TestContinenteColumnLayout`** (6 tests): Tests the post-reconstruction text produced for a two-column Continente receipt. Uses `continente_column_layout.txt` fixture — a receipt where right-column prices have been correctly placed on the same line as their quantity expressions (as reconstruction produces). Covers: item count (1), price on same line as qty (1), weighted item with price_unit (1), DESCONTO skip (1), full `parse_items()` list (1), date extraction (1).
+
+**`TestWeightFromName`** (15 tests): Verifies that `ParsedItem.weight_from_name` is `True` exactly when weight was extracted from a token in the product name, and `False` in all other cases. Continente cases (6): NxWG token `3*90G` (1), standalone `50G` in name (1), `1KG` in name with price on next line (1), Pattern 2 full form till weight (1), Pattern 2 short form till weight (1), no weight at all (1). Pingo Doce cases (9): standalone `150G` (1), weight glued to brand code `PD400G` (1), NxWG `4X170GPD` (1), standalone `170G` with next-line price (1), inline till weight (1), short-form till weight (1), NU-only no weight (1), no weight (1), NU × integer qty no weight (1).
 
 ---
 

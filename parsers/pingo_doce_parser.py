@@ -458,6 +458,7 @@ class PingoDoceParser(BaseParser):
                     total_price=total_price,
                     weight=weight,
                     price_unit=price_unit,
+                    weight_from_name=False,  # weight is a till measurement (decimal kg from receipt line)
                 )
             ]
 
@@ -498,6 +499,7 @@ class PingoDoceParser(BaseParser):
                     total_price=per_unit_price,
                     weight=weight,
                     price_unit=price_unit,
+                    weight_from_name=weight is not None,  # weight extracted from product name token
                 )
                 for _ in range(total_rows)
             ]
@@ -558,6 +560,7 @@ class PingoDoceParser(BaseParser):
                     total_price=per_unit_price,
                     weight=weight,
                     price_unit=price_unit,
+                    weight_from_name=weight is not None,  # weight from NxWG token in product name
                 )
                 for _ in range(quantity)
             ]
@@ -577,6 +580,7 @@ class PingoDoceParser(BaseParser):
                     total_price=per_unit_price,
                     weight=None,
                     price_unit=None,
+                    weight_from_name=False,  # NU token gives quantity only, no weight
                 )
                 for _ in range(quantity)
             ]
@@ -596,6 +600,7 @@ class PingoDoceParser(BaseParser):
                 total_price=total_price,
                 weight=weight,
                 price_unit=price_unit,
+                weight_from_name=weight is not None,  # weight extracted from standalone token in product name
             )
         ]
 
