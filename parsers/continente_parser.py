@@ -64,7 +64,9 @@ class ContinenteParser(BaseParser):
     Parses OCR text from a Continente supermarket receipt.
 
     Inherits shared utilities (price normalisation, weight extraction,
-    name cleaning) from BaseParser. Only store-specific logic lives here.
+    name cleaning, round_half_up, compute_price_unit) and shared regex
+    primitives (_RE_PRICE_ONLY, _RE_QTY_LINE_SHORT) from BaseParser.
+    Only store-specific logic lives here.
     """
 
     store = "continente"
@@ -72,6 +74,10 @@ class ContinenteParser(BaseParser):
     # ------------------------------------------------------------------
     # Regex constants — compiled once at class level for performance.
     # Using named groups so match access reads like documentation.
+    #
+    # _RE_PRICE_ONLY and _RE_QTY_LINE_SHORT are inherited from BaseParser
+    # (identical in all store parsers; centralised there to prevent silent
+    # divergence).  All other constants below are Continente-specific.
     # ------------------------------------------------------------------
 
     # Matches the VAT prefix that Continente prepends to every item line.
@@ -80,47 +86,34 @@ class ContinenteParser(BaseParser):
     #   pattern handles all variants in one shot.
     _RE_VAT_PREFIX = re.compile(r"^[\(<]\s*[A-Z]\s*[\)>]\s*")
 
-    # Matches the two-line quantity/price block that follows some item names:
-    #   "5 X 0,20   1,00"    ← integer count × unit price
-    #   "1,015 X 2,49   2,53" ← decimal weight-kg × price/kg
+    # Matches the full (3-field) quantity/price line that follows item names:
+    #   "5 X 0,20 1,00"      ← integer count × unit price × total
+    #   "1,015 X 2,49 2,53"  ← decimal weight-kg × price/kg × total
     # Named groups:
-    #   qty_or_weight : the number before X (may contain a comma → it's a weight)
+    #   qty_or_weight : the number before X (comma → weight in kg; no comma → count)
     #   unit_price    : price per unit or price per kg
-    #   total_price   : total charged for this line (present when OCR merges all three
-    #                   fields onto a single line)
+    #   total_price   : total charged for this line
     #
-    # TWO variants are handled:
-    #   Full  (3-field):  "1,015 X 2,49 2,53"   — all on one line
-    #   Short (2-field):  "5 X 0,20"             — total on the NEXT line
+    # Anchored to start (^) because Continente always places the qty/price block
+    # on its own line — never inline with the item name.  PingoDoce must use
+    # .search() for inline detection and therefore cannot anchor to start; its
+    # _RE_QTY_LINE_FULL remains store-specific.
+    #
+    # Short (2-field) form — "5 X 0,20" with total on the next line — is identical
+    # in both parsers and is inherited from BaseParser as _RE_QTY_LINE_SHORT.
     _RE_QTY_LINE_FULL = re.compile(
         r"^(?P<qty_or_weight>[\d,\.]+)\s+[Xx]\s+(?P<unit_price>[\d,\.]+)\s+(?P<total_price>[\d,\.]+)$"
     )
-    _RE_QTY_LINE_SHORT = re.compile(
-        r"^(?P<qty_or_weight>[\d,\.]+)\s+[Xx]\s+(?P<unit_price>[\d,\.]+)$"
-    )
 
-    # Matches a standalone price line — a line that contains ONLY a decimal price.
-    # Accepts both comma ("1,69") and period ("4.79") as decimal separator because
-    # Google Vision OCR occasionally misreads a comma as a period on receipt scans.
+    # _RE_PRICE_ONLY is inherited from BaseParser — see base_parser.py for the
+    # pattern and rationale.  It was identical in both store parsers and is
+    # centralised there to prevent silent divergence.
     #
-    # CAVEAT: a period-decimal number that is NOT a price (e.g. a weight token from a
-    # malformed qty line) could theoretically match.  In practice this does not occur
-    # because weight tokens only appear as part of a full qty line, never alone.
-    _RE_PRICE_ONLY = re.compile(r"^\d+[,\.]\d+$")
-
-    # ⚠  DORMANT — not used in the active parsing pipeline (2026-05 raw_name refactor).
-    # Kept as a ready-made tool if weight stripping is ever re-enabled.
-    # Only referenced by the dormant _strip_weight_from_name() override below.
-    # PLANNED REMOVAL: will be deleted in the same future refactoring as _strip_weight_from_name.
-    #
-    # Matches a weight+unit token anywhere inside a product name.
-    # Deliberately broader than BaseParser.extract_weight_from_name to also
-    # find tokens like "1KG" (no space between number and unit).
-    # Used to strip the weight token from the name string.
-    _RE_WEIGHT_IN_NAME = re.compile(
-        r"\b(\d[\d,\.]*)\s*(KG|GRS?|G|ML|L)\b",
-        re.IGNORECASE,
-    )
+    # _RE_WEIGHT_IN_NAME (⚠ DORMANT) has been removed.  It was only referenced
+    # by the dormant _strip_weight_from_name() override, which has also been
+    # removed.  BaseParser._strip_weight_from_name() (also dormant) is sufficient
+    # if weight stripping is ever re-activated.  See base_parser.py for
+    # re-activation instructions.
 
     # Matches the NxWG pattern embedded in a product name:
     #   "4X160G"  → quantity=4, per-unit weight 160 g
@@ -604,43 +597,6 @@ class ContinenteParser(BaseParser):
                 weight_from_name=weight is not None,  # weight extracted from standalone token in product name
             )
         ]
-
-    def _strip_weight_from_name(self, name: str) -> str:
-        """
-        Remove a standalone weight token (e.g. "400G", "800 GR", "1KG") from
-        a product name string.
-
-        ╔════════════════════════════════════════════════════════════════════╗
-        ║  ⚠  DORMANT — NOT CALLED IN THE ACTIVE PARSING PIPELINE  ⚠       ║
-        ║                                                                    ║
-        ║  This is a Continente-specific OVERRIDE of BaseParser's method    ║
-        ║  of the same name. It uses the class-level _RE_WEIGHT_IN_NAME     ║
-        ║  regex (also dormant) instead of a locally compiled one.          ║
-        ║                                                                    ║
-        ║  As of the 2026-05 raw_name refactor, weight tokens are           ║
-        ║  PRESERVED in raw_name. See BaseParser._strip_weight_from_name()  ║
-        ║  for the full dormancy rationale, re-activation instructions,     ║
-        ║  and planned removal notice.                                       ║
-        ╚════════════════════════════════════════════════════════════════════╝
-
-        Args:
-            name: Product name string potentially containing a weight token.
-
-        Returns:
-            Name string with the weight token removed and excess whitespace
-            collapsed. Returns the original string unchanged if no weight
-            token is found.
-
-        Examples:
-            "CARCACA PORTUGUESA 70G"        → "CARCACA PORTUGUESA"
-            "SOPA DE AGRIAO 800 GR CZ CNT"  → "SOPA DE AGRIAO CZ CNT"
-            "MANGA"                         → "MANGA"
-        """
-        # Remove the weight token (number + optional space + unit).
-        # Uses _RE_WEIGHT_IN_NAME (also dormant — see class-level comment).
-        cleaned = self._RE_WEIGHT_IN_NAME.sub("", name)
-        # Collapse any double spaces created by the removal.
-        return " ".join(cleaned.split())
 
     def is_section_header(self, line: str) -> bool:
         """

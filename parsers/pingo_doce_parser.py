@@ -96,7 +96,8 @@ class PingoDoceParser(BaseParser):
     Parses OCR text from a Pingo Doce supermarket receipt.
 
     Inherits shared utilities (price normalisation, weight extraction,
-    name cleaning, round_half_up, compute_price_unit) from BaseParser.
+    name cleaning, round_half_up, compute_price_unit) and shared regex
+    primitives (_RE_PRICE_ONLY, _RE_QTY_LINE_SHORT) from BaseParser.
     Only Pingo Doce-specific logic lives here.
     """
 
@@ -104,6 +105,10 @@ class PingoDoceParser(BaseParser):
 
     # ------------------------------------------------------------------
     # Regex constants — compiled once at class level for performance.
+    #
+    # _RE_PRICE_ONLY and _RE_QTY_LINE_SHORT are inherited from BaseParser
+    # (identical in all store parsers; centralised there to prevent silent
+    # divergence).  All other constants below are Pingo Doce-specific.
     # ------------------------------------------------------------------
 
     # Matches the VAT prefix that Pingo Doce prepends to every item line.
@@ -121,16 +126,6 @@ class PingoDoceParser(BaseParser):
     _RE_QTY_LINE_FULL = re.compile(
         r"(?P<qty_or_weight>[\d,\.]+)\s+[Xx]\s+(?P<unit_price>[\d,\.]+)\s+(?P<total_price>[\d,\.]+)$"
     )
-
-    # Matches a short qty line with no total (total is on the following line).
-    # Only used as .match() on a standalone next line (not as inline search).
-    _RE_QTY_LINE_SHORT = re.compile(
-        r"^(?P<qty_or_weight>[\d,\.]+)\s+[Xx]\s+(?P<unit_price>[\d,\.]+)$"
-    )
-
-    # Matches a standalone price line (a line that contains only a price).
-    # Accepts both "," and "." as decimal separators (OCR misread tolerance).
-    _RE_PRICE_ONLY = re.compile(r"^\d+[,\.]\d+$")
 
     # NxWG — Pingo Doce-specific version WITHOUT a trailing word-boundary \b.
     # WHY: In Pingo Doce, brand suffixes are sometimes glued to weight tokens

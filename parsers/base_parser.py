@@ -43,6 +43,41 @@ class BaseParser(ABC):
     # {"continente", "pingo_doce"}
     store: str = ""
 
+    # ------------------------------------------------------------------
+    # Shared regex constants — inherited by all subclasses.
+    #
+    # These patterns describe receipt primitives that are format-neutral:
+    # every Portuguese supermarket uses the same decimal number syntax and
+    # the same short qty-line form.  Centralising them here eliminates the
+    # risk of silent divergence if one subclass's copy is updated while
+    # another's is not.
+    #
+    # Store-specific patterns (_RE_VAT_PREFIX, _RE_QTY_LINE_FULL,
+    # _RE_NxWG_IN_NAME, _RE_DATE, …) are intentionally left in each
+    # subclass — they differ in non-trivial ways (anchoring strategy,
+    # boundary rules, date format support) that reflect genuine per-store
+    # receipt format differences.  See each subclass for WHY comments.
+    # ------------------------------------------------------------------
+
+    # A standalone price line — a line that contains ONLY a decimal number.
+    # Accepts both "," and "." as decimal separators because Google Vision OCR
+    # occasionally misreads a comma as a period on receipt scans.
+    # Used to detect:
+    #   - a price following a short qty line   ("5 X 0,20" → next line "1,00")
+    #   - a price following a name-only line   ("MANGA MATURADA" → next line "3,00")
+    #   - an inline trailing price token       (last token of "MOUSSE CHOC.PD 1,29")
+    _RE_PRICE_ONLY = re.compile(r"^\d+[,\.]\d+$")
+
+    # Short (2-field) qty line — total is on the following line.
+    # Full (3-field) variants (_RE_QTY_LINE_FULL) differ between stores:
+    # Continente anchors to start (^) because its qty blocks are always on
+    # their own line; PingoDoce omits the ^ anchor to support .search() for
+    # inline detection.  The short form is always matched at line start with
+    # .match() in both parsers — identical pattern, safe to share.
+    _RE_QTY_LINE_SHORT = re.compile(
+        r"^(?P<qty_or_weight>[\d,\.]+)\s+[Xx]\s+(?P<unit_price>[\d,\.]+)$"
+    )
+
     def __init__(self, ocr_text: str):
         """
         Args:

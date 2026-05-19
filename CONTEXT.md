@@ -40,7 +40,7 @@ All receipt text is in Portuguese.
 **OCR format inconsistency:** The same physical weight may appear as `400G` or `400 G` across different scans. These create separate product rows. This is accepted as a known limitation and corrected manually via SQL UPDATE.
 
 **Dormant switching infrastructure:**
-- Standalone weight stripping: `_strip_weight_from_name()` in `parsers/base_parser.py` (and its `ContinenteParser` override) — marked `⚠ DORMANT` with re-activation instructions.
+- Standalone weight stripping: `_strip_weight_from_name()` in `parsers/base_parser.py` — marked `⚠ DORMANT` with re-activation instructions. The `ContinenteParser`-specific override was removed on 2026-05-19; it was the only consumer of the also-removed `_RE_WEIGHT_IN_NAME` class-level constant. `BaseParser`'s implementation is sufficient if the feature is re-activated.
 - NxWG full-token preservation (the 2026-05 original design): at each NxWG code site in `continente_parser.py` and `pingo_doce_parser.py`, the old single-line `clean_name = self.clean_product_name(name_part)` is preserved inside a `⚠ DORMANT ALTERNATIVE` box alongside the active multiplier-stripping code.
 - NU token preservation: same box pattern in `pingo_doce_parser.py`.
 - `clean_product_name` does **not** strip trailing dots (removed 2026-05-19); NU tokens are stripped upstream before the method is called, so no artefact trailing dots reach it.
@@ -241,7 +241,7 @@ This is consistent with `BaseParser.compute_price_unit()` which uses the same `D
 
 When the receipt explicitly states a unit price (e.g. `1,015 X 2,49  2,53`), the calculated value is compared against the stated value. If the difference exceeds 10%, a WARNING is logged.
 
-**Warning business rule:** if a parser emits a warning for an item, that item is **not written to the database**. It is flagged in the logs for manual review. The developer manually inserts a corrected row if the item is valid. This prevents corrupt price-per-kg values from entering the analysis table silently.
+**Warning business rule:** warnings are logged with `log_parse_warning()` but do **not** prevent an item from being saved. All `ParsedItem` objects returned by `parse_items()` are written to the database. The 10% sanity check on unit price emits a WARNING at `DEBUG` level so deviations are visible in the log, but the item is still persisted. Lines that cannot be parsed at all produce no `ParsedItem` (they are silently skipped), so there is no concept of a "flagged item" in the data.
 
 Discount lines (`POUPANCA`, `DESCONTO DIRETO`) are skipped. The adjacent item price is stored as printed. Discounts are not tracked per item.
 
@@ -601,6 +601,12 @@ Abstract base class. `store: str = ""` class attribute. `__init__` takes `ocr_te
 - `parse_items() → list[ParsedItem]`
 - `parse_date() → date`
 
+**Shared regex constants** (class-level; inherited by all subclasses):
+
+- **`_RE_PRICE_ONLY`** — `r"^\d+[,\.]\d+$"` — matches a standalone price token on its own line. Centralised here because both `ContinenteParser` and `PingoDoceParser` use an identical pattern; keeping them in sync in one place prevents silent divergence.
+
+- **`_RE_QTY_LINE_SHORT`** — matches the short 2-field quantity block `qty X unit_price` (without a trailing total). Also identical across both current store parsers. Shared here for the same divergence-prevention reason. Store-specific `_RE_QTY_LINE_FULL` variants remain in each subclass because their anchoring strategies differ (Continente uses a `^` anchor; Pingo Doce does not, to support inline search).
+
 **Shared utility methods** (concrete; subclasses inherit):
 
 - **`normalise_price(price_str) → float | None`** — converts Portuguese comma-decimal strings (`"1,89"`) to Python floats. Returns `None` on failure (lets the caller decide if a missing price is fatal).
@@ -613,9 +619,9 @@ Abstract base class. `store: str = ""` class attribute. `__init__` takes `ocr_te
 
 - **`extract_weight_from_name(name) → float | None`** — searches for a standalone weight token anywhere in a product name string and returns the weight in kg. Does not handle `NxWG` tokens (quantity × weight) — those are resolved upstream in `parse_items()`.
 
-- **`_strip_weight_from_name(name) → str`** — removes a standalone weight token from a product name and collapses excess whitespace. Separate from `clean_product_name()` because removing a weight token changes the semantic content of the name (opt-in step).
+- **`_strip_weight_from_name(name) → str`** ⚠ DORMANT — removes a standalone weight token from a product name and collapses excess whitespace. Separate from `clean_product_name()` because removing a weight token changes the semantic content of the name (opt-in step). Not called anywhere in the current parse pipeline; kept for easy re-activation.
 
-- **`clean_product_name(name) → str`** — lightly cleans an OCR product name: uppercases, collapses whitespace, strips trailing punctuation artefacts (`()[]-, .`). Intentionally non-destructive — raw_name stays close to what appears on the receipt.
+- **`clean_product_name(name) → str`** — lightly cleans an OCR product name: uppercases, collapses whitespace, strips trailing punctuation artefacts (`()[]-,`). Trailing dots are intentionally preserved — a trailing period is often part of an abbreviation (e.g. `"DESC."`) and must not be stripped. Intentionally non-destructive — raw_name stays close to what appears on the receipt.
 
 - **`is_section_header(line) → bool`** — returns `True` for empty lines, separator lines (dashes/equals), and lines containing only digits and punctuation (totals, codes). Subclasses can override and call `super()` to add store-specific patterns.
 
@@ -653,15 +659,17 @@ The short form of Pattern 1 (`5 X 0,20` with total on a third line) is also hand
 - `_should_skip_line(line) → bool`
 - `_parse_with_qty_line(name_raw, qty_match, total_override) → list[ParsedItem] | None`
 - `_parse_single_line_item(name_raw) → list[ParsedItem] | None`
-- `_strip_weight_from_name(name) → str` — local override of the base class method using `_RE_WEIGHT_IN_NAME` compiled regex
 
 **Regex constants (compiled at class level):**
+
+*Inherited from `BaseParser` (do not redefine here):*
+- `_RE_PRICE_ONLY` — standalone price line (`^\d+[,\.]\d+$`) — see `base_parser.py` for pattern and rationale
+- `_RE_QTY_LINE_SHORT` — short 2-field qty block: `qty X unit_price`
+
+*Continente-specific (defined here):*
 - `_RE_VAT_PREFIX` — matches `(A)`, `(B)`, `(C)`, `<C>` prefixes
-- `_RE_QTY_LINE_FULL` — full 3-field qty/price line: `qty X unit total`
-- `_RE_QTY_LINE_SHORT` — short 2-field qty line: `qty X unit`
-- `_RE_PRICE_ONLY` — standalone price line (`^\d+[,\.]\d+$`)
-- `_RE_WEIGHT_IN_NAME` — weight token inside a name (`400G`, `1KG`, etc.)
-- `_RE_NxWG_IN_NAME` — `NxWG` embedded qty+weight token (`4X160G`, `3*90G`)
+- `_RE_QTY_LINE_FULL` — full 3-field qty/price line: `qty X unit total`; uses `^` anchor because Continente always places the qty block on its own dedicated line, never inline with the product name
+- `_RE_NxWG_IN_NAME` — `NxWG` embedded qty+weight token (`4X160G`, `3*90G`); uses `\b` word boundaries (Continente weight tokens are always cleanly delimited)
 - `_RE_DATE` — `DD/MM/YYYY`
 - `_RE_SKIP_LINE` — discount/savings lines
 
@@ -705,11 +713,15 @@ Both comma (`1,29`) and period (`1.29`) decimal separators are accepted in price
 - `is_section_header(line) → bool` — overrides base class; adds Pingo Doce-specific header keywords (`"PINGO DOCE"`, `"NIF:"`, `"ARTIGOS"`, `"RESUMO"`, `"TOTAL"`, etc.)
 
 **Regex constants (compiled at class level):**
+
+*Inherited from `BaseParser` (do not redefine here):*
+- `_RE_PRICE_ONLY` — standalone price line (`^\d+[,\.]\d+$`) — see `base_parser.py` for pattern and rationale
+- `_RE_QTY_LINE_SHORT` — short 2-field qty block: `qty X unit_price`
+
+*Pingo Doce-specific (defined here):*
 - `_RE_VAT_PREFIX` — matches `E`, `C`, `C.` prefixes
-- `_RE_QTY_LINE_FULL` — anchored to end of string (`$`); used as both `.search()` (inline) and `.match()` (standalone)
-- `_RE_QTY_LINE_SHORT` — short 2-field qty line
-- `_RE_PRICE_ONLY` — standalone price line
-- `_RE_NxWG_IN_NAME` — modified NxWG regex without trailing `\b` and with `(?<!\d)` leading boundary
+- `_RE_QTY_LINE_FULL` — anchored to end of string (`$`); used as both `.search()` (inline) and `.match()` (standalone); no leading `^` anchor because the qty block can appear inline after the product name
+- `_RE_NxWG_IN_NAME` — modified NxWG regex without trailing `\b` and with `(?<!\d)` leading boundary (needed because brand suffixes are glued to weight tokens: e.g. `4X170GPD`)
 - `_RE_NU_IN_NAME` — `NU` unit-count token (`10U`, `6U`)
 - `_RE_DATE` — named-group alternation: `(?P<dmy>\d{2}/\d{2}/\d{4})|(?P<iso>\d{4}-\d{2}-\d{2})` — matches either `DD/MM/YYYY` or `YYYY-MM-DD`
 
