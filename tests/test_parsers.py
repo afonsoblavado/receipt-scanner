@@ -330,14 +330,23 @@ class TestBaseParserUtilities:
         """
         assert self.p.clean_product_name("SORTIDO HUNGARO 250G (") == "SORTIDO HUNGARO 250G"
 
-    def test_clean_product_name_strips_trailing_dot(self):
+    def test_clean_product_name_preserves_trailing_dot(self):
         """
-        A trailing '.' is left when a NU token like '10U' is stripped from
-        a name like 'CAPS BUONDI DESC.10U' → 'CAPS BUONDI DESC.'.
-        clean_product_name must remove the trailing period.
-        Verified against the real CAPS BUONDI item in the Pingo Doce fixture.
+        A trailing '.' from an abbreviated name segment (e.g. "DESC.") must
+        be PRESERVED by clean_product_name.
+
+        The trailing-dot strip was removed in the 2026-05-19 refactor because:
+          - NU tokens are now explicitly stripped BEFORE clean_product_name is
+            called, so there are no accidental trailing-dot OCR artefacts.
+          - A dot that remains after NU stripping is semantically part of the
+            abbreviation (e.g. "CAPS BUONDI DESC.10U" → strip '10U' → "CAPS
+            BUONDI DESC.", where '.' belongs to 'DESC.', an abbreviation of
+            DESCAFEINADO).
+
+        This test confirms the new behaviour: clean_product_name leaves
+        trailing dots intact.
         """
-        assert self.p.clean_product_name("CAPS BUONDI DESC.") == "CAPS BUONDI DESC"
+        assert self.p.clean_product_name("CAPS BUONDI DESC.") == "CAPS BUONDI DESC."
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -389,12 +398,12 @@ class TestContinenteParser:
     def test_parse_items_total_count(self, continente_items):
         """
         The fixture yields 8 individual units across 6 distinct products:
-            3 × PIPOCAS (NxWG: 3*90G)
-            1 × MIST PAN MONODOSE
-            1 × MANTG AMEND CRE
-            1 × SNACK BAT OND
-            1 × PIMENTO VERDE
-            1 × CLEMENTINA
+            3 × PIPOCAS P/MICRO.SALG. CNT 90G  (NxWG: multiplier '3*' stripped, '90G' preserved)
+            1 × MIST PAN MONODOSE WAYUP 50G     (weight token preserved in raw_name)
+            1 × MANTG AMEND CRE WAYUP 1KG       (weight token preserved in raw_name)
+            1 × SNACK BAT OND C/SAL FORNO LAY S (no weight)
+            1 × PIMENTO VERDE CNT KG            (till weight — raw_name unchanged)
+            1 × CLEMENTINA ORRI KG              (till weight — raw_name unchanged)
         """
         assert len(continente_items) == 8
 
@@ -405,33 +414,37 @@ class TestContinenteParser:
         '(C) PIPOCAS P/MICRO.SALG. CNT 3*90G 1,35'
         NxWG token '3*90G' → emit 3 rows (one per individual unit).
         '*' is a documented OCR variant of the '×' multiplication symbol.
+        The NxWG multiplier '3*' is stripped; weight '90G' is PRESERVED in raw_name:
+        'PIPOCAS P/MICRO.SALG. CNT 90G'.
         """
-        rows = _by_name(continente_items, "PIPOCAS P/MICRO.SALG. CNT")
+        rows = _by_name(continente_items, "PIPOCAS P/MICRO.SALG. CNT 90G")
         assert len(rows) == 3
 
     def test_pattern3_nxwg_per_unit_price(self, continente_items):
         """Per-unit price = total / N = 1.35 / 3 = 0.45."""
-        rows = _by_name(continente_items, "PIPOCAS P/MICRO.SALG. CNT")
+        rows = _by_name(continente_items, "PIPOCAS P/MICRO.SALG. CNT 90G")
         assert all(item.total_price == pytest.approx(0.45) for item in rows)
 
     def test_pattern3_nxwg_weight_from_token(self, continente_items):
         """Weight from the NxWG token: 90G → 0.09 kg per unit."""
-        rows = _by_name(continente_items, "PIPOCAS P/MICRO.SALG. CNT")
+        rows = _by_name(continente_items, "PIPOCAS P/MICRO.SALG. CNT 90G")
         assert all(item.weight == pytest.approx(0.09) for item in rows)
 
     def test_pattern3_nxwg_price_unit_computed(self, continente_items):
         """price_unit = per_unit_price / weight = 0.45 / 0.09 = 5.0."""
-        rows = _by_name(continente_items, "PIPOCAS P/MICRO.SALG. CNT")
+        rows = _by_name(continente_items, "PIPOCAS P/MICRO.SALG. CNT 90G")
         assert all(item.price_unit == pytest.approx(5.0) for item in rows)
 
-    def test_pattern3_nxwg_token_stripped_from_raw_name(self, continente_items):
+    def test_pattern3_nxwg_multiplier_stripped_weight_preserved(self, continente_items):
         """
-        The NxWG token '3*90G' must be removed from raw_name.
-        'PIPOCAS P/MICRO.SALG. CNT 3*90G' → 'PIPOCAS P/MICRO.SALG. CNT'
+        The NxWG multiplier '3*' must be stripped from raw_name.
+        The per-unit weight token '90G' must be PRESERVED: 'PIPOCAS P/MICRO.SALG. CNT 90G'.
+        A hypothetical '3*120G' variant correctly becomes a separate products row
+        because '120G' ≠ '90G'.
         """
         names = _unique_names(continente_items)
-        assert "PIPOCAS P/MICRO.SALG. CNT" in names
-        assert not any("3*90G" in name for name in names)
+        assert "PIPOCAS P/MICRO.SALG. CNT 90G" in names
+        assert not any("3*" in name for name in names)
 
     # ── Single unit: inline price, weight extracted from name ─────────────────
 
@@ -439,28 +452,32 @@ class TestContinenteParser:
         """
         '(C) MIST PAN MONODOSE WAYUP 50G 0,99'
         Weight token '50G' → 0.05 kg; price_unit = 0.99 / 0.05 = 19.8.
+        The token is PRESERVED in raw_name: 'MIST PAN MONODOSE WAYUP 50G'.
         """
-        rows = _by_name(continente_items, "MIST PAN MONODOSE WAYUP")
+        rows = _by_name(continente_items, "MIST PAN MONODOSE WAYUP 50G")
         assert len(rows) == 1
         assert rows[0].total_price == pytest.approx(0.99)
         assert rows[0].weight == pytest.approx(0.05)
         assert rows[0].price_unit == pytest.approx(19.8)
 
-    def test_single_unit_weight_token_stripped_from_raw_name(self, continente_items):
-        """'50G' must not appear in the stored raw_name."""
+    def test_single_unit_weight_token_preserved_in_raw_name(self, continente_items):
+        """
+        The weight token '50G' must be PRESERVED in raw_name.
+        A future '100G' variant of the same product would be a separate products row.
+        """
         names = _unique_names(continente_items)
-        assert "MIST PAN MONODOSE WAYUP" in names
-        assert not any("50G" in name for name in names)
+        assert "MIST PAN MONODOSE WAYUP 50G" in names
 
     # ── Single unit: price on next line ───────────────────────────────────────
 
     def test_single_unit_price_on_next_line(self, continente_items):
         """
         '(A) MANTG AMEND CRE WAYUP 1KG' / '4,99'
-        Price is on the following OCR line; weight '1KG' in the name.
+        Price is on the following OCR line; weight token '1KG' is PRESERVED
+        in raw_name: 'MANTG AMEND CRE WAYUP 1KG'.
         price_unit = 4.99 / 1.0 = 4.99.
         """
-        rows = _by_name(continente_items, "MANTG AMEND CRE WAYUP")
+        rows = _by_name(continente_items, "MANTG AMEND CRE WAYUP 1KG")
         assert len(rows) == 1
         assert rows[0].total_price == pytest.approx(4.99)
         assert rows[0].weight == pytest.approx(1.0)
@@ -613,17 +630,19 @@ class TestPingoDoceParser:
 
     def test_parse_items_total_count(self, pingo_doce_items):
         """
-        The fixture yields 33 individual units across 10 distinct products:
-             1 × MOUSSE CHOC.PD
-            10 × CAPS BUONDI DESC     (NU=10)
-             1 × FRANGO PEITO ATP PD
-             1 × MANDARIN TANG 750
-             1 × MANGA MATURADA
-             1 × MED PESC CAB IGL0500
-             1 × MIST VEG SALT PD
-             4 × IG 00% MO&B PD      (NxWG=4)
-             1 × IG LQ MA ME/L PD
-            12 × OVO M/L AR LIV PD   (NU=6 × qty=2)
+        The fixture yields 33 individual units across 10 distinct products.
+        NxWG multipliers and NU tokens are STRIPPED from raw_name;
+        standalone weight tokens are PRESERVED:
+             1 × MOUSSE CHOC.PD 150G             (standalone weight preserved)
+            10 × CAPS BUONDI DESC.               (NU stripped; preceding '.' kept)
+             1 × FRANGO PEITO ATP PD             (till weight — raw_name unchanged)
+             1 × MANDARIN TANG 750               (plain integer, not a weight)
+             1 × MANGA MATURADA                  (till weight — raw_name unchanged)
+             1 × MED PESC CAB IGL0500            (no weight)
+             1 × MIST VEG SALT PD400G            (standalone weight preserved, glued)
+             4 × IG 00% MO&B 170GPD             (NxWG multiplier '4X' stripped, '170G' preserved)
+             1 × IG LQ MA ME/L PD170G            (standalone weight preserved, glued)
+            12 × OVO M/L AR LIV PD              (NU '6U' stripped, qty=2)
         """
         assert len(pingo_doce_items) == 33
 
@@ -634,9 +653,10 @@ class TestPingoDoceParser:
         'E MOUSSE CHOC.PD 150G 1.29'
         Last token '1.29' uses a period decimal (OCR misread variant).
         '150G' is a standalone weight token → 0.15 kg.
+        The token is PRESERVED in raw_name: 'MOUSSE CHOC.PD 150G'.
         price_unit = compute_price_unit(1.29, 0.15) = 8.6.
         """
-        rows = _by_name(pingo_doce_items, "MOUSSE CHOC.PD")
+        rows = _by_name(pingo_doce_items, "MOUSSE CHOC.PD 150G")
         assert len(rows) == 1
         assert rows[0].total_price == pytest.approx(1.29)
         assert rows[0].weight == pytest.approx(0.15)
@@ -662,11 +682,11 @@ class TestPingoDoceParser:
         """
         'C MIST VEG SALT PD400G 1,29'
         '400G' is glued to 'PD' (brand suffix) with no space.
-        extract_weight_from_name must still find '400G' → 0.4 kg and the
-        weight token must be stripped, leaving 'MIST VEG SALT PD' as raw_name.
+        extract_weight_from_name must still find '400G' → 0.4 kg, and the
+        full token is PRESERVED in raw_name: 'MIST VEG SALT PD400G'.
         price_unit = compute_price_unit(1.29, 0.4) = 3.23.
         """
-        rows = _by_name(pingo_doce_items, "MIST VEG SALT PD")
+        rows = _by_name(pingo_doce_items, "MIST VEG SALT PD400G")
         assert len(rows) == 1
         assert rows[0].weight == pytest.approx(0.4)
         assert rows[0].price_unit == pytest.approx(3.23)
@@ -677,24 +697,27 @@ class TestPingoDoceParser:
         """
         'E CAPS BUONDI DESC.10U' / '4,69'
         NU token '10U' → 10 individual rows (one per capsule unit).
+        The NU suffix is STRIPPED from raw_name; the preceding '.' is preserved:
+        'CAPS BUONDI DESC.'.
         """
-        rows = _by_name(pingo_doce_items, "CAPS BUONDI DESC")
+        rows = _by_name(pingo_doce_items, "CAPS BUONDI DESC.")
         assert len(rows) == 10
 
     def test_format_c_nu_per_unit_price(self, pingo_doce_items):
         """Per-unit price = total / N = 4.69 / 10 = 0.469."""
-        rows = _by_name(pingo_doce_items, "CAPS BUONDI DESC")
+        rows = _by_name(pingo_doce_items, "CAPS BUONDI DESC.")
         assert all(item.total_price == pytest.approx(0.469) for item in rows)
 
-    def test_format_c_nu_token_and_trailing_dot_stripped_from_name(self, pingo_doce_items):
+    def test_format_c_nu_token_stripped_from_raw_name(self, pingo_doce_items):
         """
-        '10U' must be stripped from raw_name.
-        The trailing '.' from 'DESC.10U' → 'DESC.' must also be stripped
-        by clean_product_name.  Result: 'CAPS BUONDI DESC'.
+        '10U' must be STRIPPED from raw_name. The preceding '.' is preserved,
+        giving 'CAPS BUONDI DESC.' as the final raw_name.
+        This distinguishes 'CAPS BUONDI DESC.' from a hypothetical name with
+        no NU token at all, while still grouping all 10-capsule purchases.
         """
         names = _unique_names(pingo_doce_items)
-        assert "CAPS BUONDI DESC" in names
-        assert not any("10U" in name for name in names)
+        assert "CAPS BUONDI DESC." in names
+        assert not any(name.endswith("10U") for name in names)
 
     # ── Format A: inline qty+price block, weight (decimal) pattern ───────────
 
@@ -746,20 +769,27 @@ class TestPingoDoceParser:
         'C. IG 00% MO&B 4X170GPD 1,39'
         The VAT prefix 'C.' (with OCR noise period) is stripped correctly.
         NxWG token '4X170G' is immediately followed by 'PD' (no space).
-        The Pingo Doce NxWG regex has no trailing \\b so it still matches;
-        'PD' is preserved in raw_name: 'IG 00% MO&B PD'.
+        The Pingo Doce NxWG regex has no trailing \\b so it still matches.
+        The multiplier '4X' is stripped; weight '170G' and brand suffix 'PD'
+        are preserved in raw_name: 'IG 00% MO&B 170GPD'.
         Emits 4 rows; weight=0.17 kg per unit.
         """
-        rows = _by_name(pingo_doce_items, "IG 00% MO&B PD")
+        rows = _by_name(pingo_doce_items, "IG 00% MO&B 170GPD")
         assert len(rows) == 4
         assert all(item.total_price == pytest.approx(0.3475) for item in rows)
         assert all(item.weight == pytest.approx(0.17) for item in rows)
         assert all(item.price_unit == pytest.approx(2.04) for item in rows)
 
-    def test_nxwg_token_stripped_from_name(self, pingo_doce_items):
-        """'4X170G' must not appear in any raw_name in the output."""
+    def test_nxwg_multiplier_stripped_weight_preserved(self, pingo_doce_items):
+        """
+        The NxWG multiplier '4X' must be STRIPPED from raw_name.
+        The per-unit weight token '170G' must remain: 'IG 00% MO&B 170GPD'.
+        A hypothetical '6X170GPD' pack correctly becomes a separate row because
+        the pack count changes, but the weight-per-unit stays the same.
+        """
         names = _unique_names(pingo_doce_items)
-        assert not any("4X170G" in name for name in names)
+        assert "IG 00% MO&B 170GPD" in names
+        assert not any("4X" in name for name in names)
 
     # ── Format C: price on next line + standalone weight in name ─────────────
 
@@ -768,9 +798,9 @@ class TestPingoDoceParser:
         'C IG LQ MA ME/L PD170G' / '0,37'
         '170G' is a standalone weight token (not NxWG — no X).
         weight=0.17 kg; price_unit = compute_price_unit(0.37, 0.17) = 2.18.
-        raw_name: 'IG LQ MA ME/L PD' (token stripped).
+        The token is PRESERVED in raw_name: 'IG LQ MA ME/L PD170G'.
         """
-        rows = _by_name(pingo_doce_items, "IG LQ MA ME/L PD")
+        rows = _by_name(pingo_doce_items, "IG LQ MA ME/L PD170G")
         assert len(rows) == 1
         assert rows[0].total_price == pytest.approx(0.37)
         assert rows[0].weight == pytest.approx(0.17)
@@ -784,16 +814,21 @@ class TestPingoDoceParser:
         Inline qty block: qty_packs=2, units_per_pack=6 (from '6U').
         Total rows = 2 × 6 = 12.
         Per-unit price = round_half_up(2.09 / 6, 4) = 0.3483.
+        The NU token '6U' is STRIPPED from raw_name: 'OVO M/L AR LIV PD'.
         """
         rows = _by_name(pingo_doce_items, "OVO M/L AR LIV PD")
         assert len(rows) == 12
         assert all(item.total_price == pytest.approx(0.3483) for item in rows)
 
-    def test_nu_token_stripped_from_ovo_name(self, pingo_doce_items):
-        """'6U' must not appear in raw_name."""
+    def test_nu_token_stripped_from_ovo_raw_name(self, pingo_doce_items):
+        """
+        '6U' must be STRIPPED from raw_name: 'OVO M/L AR LIV PD'.
+        The NU token encodes pack size; its removal is the same design
+        decision as treating multiple-unit buys as N separate rows.
+        """
         names = _unique_names(pingo_doce_items)
         assert "OVO M/L AR LIV PD" in names
-        assert not any("6U" in name for name in names)
+        assert not any(name.endswith("6U") for name in names)
 
     # ── Discount and category line skipping ───────────────────────────────────
 
@@ -985,26 +1020,26 @@ class TestWeightFromName:
 
     def test_continente_nxwg_weight_is_from_name(self, continente_items):
         """
-        PIPOCAS P/MICRO.SALG. CNT — NxWG token '3*90G' in name.
-        Weight is the per-unit package weight embedded in the name → canonical.
+        PIPOCAS P/MICRO.SALG. CNT 90G — NxWG token '3*90G' in name; multiplier
+        stripped, weight token '90G' preserved in raw_name → canonical.
         All 3 rows must have weight_from_name=True.
         """
-        rows = _by_name(continente_items, "PIPOCAS P/MICRO.SALG. CNT")
+        rows = _by_name(continente_items, "PIPOCAS P/MICRO.SALG. CNT 90G")
         assert all(item.weight_from_name is True for item in rows)
 
     def test_continente_standalone_weight_in_name_is_from_name(self, continente_items):
         """
-        MIST PAN MONODOSE WAYUP — standalone '50G' token in name → canonical.
+        MIST PAN MONODOSE WAYUP 50G — standalone '50G' token in name → canonical.
         """
-        rows = _by_name(continente_items, "MIST PAN MONODOSE WAYUP")
+        rows = _by_name(continente_items, "MIST PAN MONODOSE WAYUP 50G")
         assert len(rows) == 1
         assert rows[0].weight_from_name is True
 
     def test_continente_price_on_next_line_weight_in_name_is_from_name(self, continente_items):
         """
-        MANTG AMEND CRE WAYUP — '1KG' token in name, price on next OCR line → canonical.
+        MANTG AMEND CRE WAYUP 1KG — '1KG' token in name, price on next OCR line → canonical.
         """
-        rows = _by_name(continente_items, "MANTG AMEND CRE WAYUP")
+        rows = _by_name(continente_items, "MANTG AMEND CRE WAYUP 1KG")
         assert len(rows) == 1
         assert rows[0].weight_from_name is True
 
@@ -1045,33 +1080,34 @@ class TestWeightFromName:
 
     def test_pingo_doce_standalone_weight_in_name_is_from_name(self, pingo_doce_items):
         """
-        MOUSSE CHOC.PD — standalone '150G' token in name → canonical.
+        MOUSSE CHOC.PD 150G — standalone '150G' token in name → canonical.
         """
-        rows = _by_name(pingo_doce_items, "MOUSSE CHOC.PD")
+        rows = _by_name(pingo_doce_items, "MOUSSE CHOC.PD 150G")
         assert len(rows) == 1
         assert rows[0].weight_from_name is True
 
     def test_pingo_doce_weight_glued_to_brand_suffix_is_from_name(self, pingo_doce_items):
         """
-        MIST VEG SALT PD — weight token '400G' glued to brand code 'PD400G' in name → canonical.
+        MIST VEG SALT PD400G — weight token '400G' glued to brand code in name → canonical.
         """
-        rows = _by_name(pingo_doce_items, "MIST VEG SALT PD")
+        rows = _by_name(pingo_doce_items, "MIST VEG SALT PD400G")
         assert len(rows) == 1
         assert rows[0].weight_from_name is True
 
     def test_pingo_doce_nxwg_weight_is_from_name(self, pingo_doce_items):
         """
-        IG 00% MO&B PD — NxWG token '4X170GPD' in name → canonical.
+        IG 00% MO&B 170GPD — NxWG token '4X170GPD' in name; multiplier
+        stripped, weight token '170G' preserved in raw_name → canonical.
         All 4 rows must have weight_from_name=True.
         """
-        rows = _by_name(pingo_doce_items, "IG 00% MO&B PD")
+        rows = _by_name(pingo_doce_items, "IG 00% MO&B 170GPD")
         assert all(item.weight_from_name is True for item in rows)
 
     def test_pingo_doce_standalone_weight_with_next_line_price_is_from_name(self, pingo_doce_items):
         """
-        IG LQ MA ME/L PD — standalone '170G' token in name (not NxWG), price on next line → canonical.
+        IG LQ MA ME/L PD170G — standalone '170G' token in name (not NxWG), price on next line → canonical.
         """
-        rows = _by_name(pingo_doce_items, "IG LQ MA ME/L PD")
+        rows = _by_name(pingo_doce_items, "IG LQ MA ME/L PD170G")
         assert len(rows) == 1
         assert rows[0].weight_from_name is True
 
@@ -1099,10 +1135,10 @@ class TestWeightFromName:
 
     def test_pingo_doce_nu_only_item_is_not_from_name(self, pingo_doce_items):
         """
-        CAPS BUONDI DESC — NU token '10U' gives quantity only, no weight.
+        CAPS BUONDI DESC. — NU token '10U' stripped; preceding '.' kept.
         weight is None; weight_from_name must be False.
         """
-        rows = _by_name(pingo_doce_items, "CAPS BUONDI DESC")
+        rows = _by_name(pingo_doce_items, "CAPS BUONDI DESC.")
         assert rows[0].weight is None
         assert rows[0].weight_from_name is False
 
@@ -1118,7 +1154,7 @@ class TestWeightFromName:
 
     def test_pingo_doce_nu_with_qty_is_not_from_name(self, pingo_doce_items):
         """
-        OVO M/L AR LIV PD — NU × integer qty ('6U 2 X 2,09 6,27'), no weight token.
+        OVO M/L AR LIV PD — NU '6U' stripped; no weight token in name.
         weight is None; weight_from_name must be False.
         """
         rows = _by_name(pingo_doce_items, "OVO M/L AR LIV PD")

@@ -27,6 +27,24 @@ All receipt text is in Portuguese.
 
 **raw_name is always stored in uppercase** — OCR occasionally introduces mixed case; normalising to uppercase ensures consistent product table lookups since the unique key is `(raw_name, store)`.
 
+### raw_name token-preservation policy *(introduced 2026-05, revised 2026-05-19)*
+
+**Standalone weight tokens** (e.g. `400G`, `1KG`, `170ML`) are **preserved** in `raw_name` exactly as OCR produces them. They are never stripped before storage.
+
+**Rationale:** If standalone weight tokens were stripped, `"COGUMELOS CNT LAMINADOS 400G"` and `"COGUMELOS CNT LAMINADOS 1KG"` would collapse to the same `raw_name`. Because `(raw_name, store)` is the products-table unique key, the first scanned size would silently "win" the `product.weight` field — no error, permanently wrong data. With weight tokens preserved, each package size is a distinct row and the key remains a valid SKU identifier.
+
+**NxWG tokens** (e.g. `3*90G`, `4X160G`): only the **multiplier prefix** (e.g. `3*`, `4X`) is stripped from `raw_name`; the **per-unit weight** (e.g. `90G`, `160G`) is preserved. The quantity is encoded by emitting N separate `ParsedItem` rows — the same pattern as buying the same item N times. Different package weights (e.g. `90G` vs `120G`) still resolve to distinct products-table rows.
+
+**NU tokens** (e.g. `10U`, `6U`): **stripped entirely** from `raw_name`. The count is encoded by emitting N separate `ParsedItem` rows. Any preceding separator character (e.g. the `.` in `DESC.10U`) is intentionally preserved — it is part of the abbreviation, not an OCR artefact.
+
+**OCR format inconsistency:** The same physical weight may appear as `400G` or `400 G` across different scans. These create separate product rows. This is accepted as a known limitation and corrected manually via SQL UPDATE.
+
+**Dormant switching infrastructure:**
+- Standalone weight stripping: `_strip_weight_from_name()` in `parsers/base_parser.py` (and its `ContinenteParser` override) — marked `⚠ DORMANT` with re-activation instructions.
+- NxWG full-token preservation (the 2026-05 original design): at each NxWG code site in `continente_parser.py` and `pingo_doce_parser.py`, the old single-line `clean_name = self.clean_product_name(name_part)` is preserved inside a `⚠ DORMANT ALTERNATIVE` box alongside the active multiplier-stripping code.
+- NU token preservation: same box pattern in `pingo_doce_parser.py`.
+- `clean_product_name` does **not** strip trailing dots (removed 2026-05-19); NU tokens are stripped upstream before the method is called, so no artefact trailing dots reach it.
+
 No product name normalisation or categorisation at parse time — categories are filled manually later via `--enrich`.
 
 ---

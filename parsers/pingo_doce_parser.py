@@ -52,15 +52,18 @@ PINGO DOCE RECEIPT FORMAT (documented from real OCR samples):
 
   SPECIAL TOKENS WITHIN NAMES:
     NxWG  — "4X170G" (or with *): N units, each weighing W grams.
-             Emits N rows; strips token from raw_name.
+             Emits N rows; strips the multiplier prefix (e.g. "4X") from raw_name,
+             preserving the per-unit weight token (e.g. "170G").
              Note: the token can be glued to a brand suffix — "4X170GPD" —
              so the trailing word-boundary check is intentionally omitted
              from the NxWG regex in this parser.
     NU    — "10U", "6U": N units per pack (no weight given per unit).
-             Emits N rows; strips token from raw_name.
+             Emits N rows; strips the NU suffix from raw_name. Any preceding
+             separator character (e.g. "." in "DESC.10U") is preserved.
              Combines with an integer qty line: "6U 3 X 2,09" → 3×6 = 18 rows.
     WEIGHT — "400G", "PD170G", "400 G" standalone weight token (not part of
-              NxWG). Extracts weight, strips from name, computes price_unit.
+              NxWG). Extracts weight; token is PRESERVED in raw_name so
+              different package sizes (e.g. "400G" vs "800G") are distinct SKUs.
 
   PRICE FORMAT:
     Both comma ("1,29") and period ("1.29") decimal separators appear.
@@ -480,11 +483,24 @@ class PingoDoceParser(BaseParser):
             units_per_pack = int(nu_match.group(1)) if nu_match else 1
             total_rows = qty_packs * units_per_pack
 
-            # Strip NU from name (if present), then extract weight and clean.
-            name_after_nu = self._RE_NU_IN_NAME.sub("", name_raw) if nu_match else name_raw
-            weight = self.extract_weight_from_name(name_after_nu)
-            name_stripped = self._strip_weight_from_name(name_after_nu)
-            clean_name = self.clean_product_name(name_stripped)
+            # Strip the NU token from the name before cleaning.
+            # Weight extraction: call on name_raw — the NU suffix ('U') does not
+            # match the weight regex (KG|G|GR|GRS|ML|L), so NU never interferes.
+            # Standalone weight tokens in the name are PRESERVED in raw_name
+            # (only the NU token is stripped here).
+            # See CONTEXT.md §raw_name policy for full rationale.
+            #
+            # ╔══════════════════════════════════════════════════════════════════╗
+            # ║  ⚠  DORMANT ALTERNATIVE — preserve NU token in raw_name      ║
+            # ║  (original 2026-05 design; rolled back 2026-05-19)            ║
+            # ║  Decision may be revisited. To re-activate:                  ║
+            # ║    Replace the four lines below with:                        ║
+            # ║        weight     = self.extract_weight_from_name(name_raw)  ║
+            # ║        clean_name = self.clean_product_name(name_raw)        ║
+            # ╚══════════════════════════════════════════════════════════════════╝
+            weight = self.extract_weight_from_name(name_raw)
+            name_nu_stripped = self._RE_NU_IN_NAME.sub("", name_raw) if nu_match else name_raw
+            clean_name = self.clean_product_name(name_nu_stripped)
 
             # Per-unit price: price_per_pack / units_per_pack (half-up, 4 dp).
             per_unit_price = self.round_half_up(unit_price / units_per_pack, decimals=4)
@@ -545,8 +561,21 @@ class PingoDoceParser(BaseParser):
         if nxwg_match:
             quantity = int(nxwg_match.group(1))
             weight = self.normalise_weight(nxwg_match.group(2) + nxwg_match.group(3))
-            name_stripped = self._RE_NxWG_IN_NAME.sub("", name_part)
-            clean_name = self.clean_product_name(name_stripped)
+            # Strip the NxWG multiplier (e.g. "4X"), preserving the per-unit
+            # weight token (e.g. "170G") in raw_name.
+            # See CONTEXT.md §raw_name policy for full rationale.
+            #
+            # ╔══════════════════════════════════════════════════════════════════╗
+            # ║  ⚠  DORMANT ALTERNATIVE — preserve full NxWG token in raw_name  ║
+            # ║  (original 2026-05 design; rolled back 2026-05-19)             ║
+            # ║  Decision may be revisited. To re-activate:                   ║
+            # ║    Replace the three lines below with:                        ║
+            # ║        clean_name = self.clean_product_name(name_part)        ║
+            # ╚══════════════════════════════════════════════════════════════════╝
+            nxwg_weight_only = self._RE_NxWG_IN_NAME.sub(
+                lambda m: m.group(2) + m.group(3), name_part
+            )
+            clean_name = self.clean_product_name(nxwg_weight_only)
 
             per_unit_price = self.round_half_up(total_price / quantity, decimals=4)
 
@@ -569,8 +598,19 @@ class PingoDoceParser(BaseParser):
         nu_match = self._RE_NU_IN_NAME.search(name_part)
         if nu_match:
             quantity = int(nu_match.group(1))
-            name_stripped = self._RE_NU_IN_NAME.sub("", name_part)
-            clean_name = self.clean_product_name(name_stripped)
+            # Strip the NU token. Any preceding separator (e.g. "." in
+            # "DESC.10U") is retained — only the digit+U suffix is removed.
+            # See CONTEXT.md §raw_name policy for full rationale.
+            #
+            # ╔══════════════════════════════════════════════════════════════════╗
+            # ║  ⚠  DORMANT ALTERNATIVE — preserve NU token in raw_name      ║
+            # ║  (original 2026-05 design; rolled back 2026-05-19)            ║
+            # ║  Decision may be revisited. To re-activate:                  ║
+            # ║    Replace the two lines below with:                         ║
+            # ║        clean_name = self.clean_product_name(name_part)       ║
+            # ╚══════════════════════════════════════════════════════════════════╝
+            name_nu_stripped = self._RE_NU_IN_NAME.sub("", name_part)
+            clean_name = self.clean_product_name(name_nu_stripped)
 
             per_unit_price = self.round_half_up(total_price / quantity, decimals=4)
 
@@ -587,8 +627,15 @@ class PingoDoceParser(BaseParser):
 
         # Sub-case 3: Single unit (may have a weight token in the name).
         weight = self.extract_weight_from_name(name_part)
-        name_stripped = self._strip_weight_from_name(name_part)
-        clean_name = self.clean_product_name(name_stripped)
+
+        # DESIGN DECISION: preserve the weight token in raw_name.
+        # See the NxWG block above and CONTEXT.md §raw_name policy for full rationale.
+        #
+        # TO SWITCH BACK (strip weight token from raw_name):
+        #   Replace the two lines below with:
+        #       name_stripped = self._strip_weight_from_name(name_part)
+        #       clean_name    = self.clean_product_name(name_stripped)
+        clean_name = self.clean_product_name(name_part)
 
         price_unit: Optional[float] = None
         if weight:

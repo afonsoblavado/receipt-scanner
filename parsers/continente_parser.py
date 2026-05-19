@@ -29,7 +29,7 @@ CONTINENTE RECEIPT FORMAT (documented from real OCR samples):
 
       Pattern 3 — NxWG embedded in name (single receipt line):
           (A) IOG LIQ 00% CNT MOR 4X160G    1,39
-          → emit 4 rows, strip "4X160G" from name,
+          → emit 4 rows, strip multiplier "4X" from name (keep "160G" in raw_name),
             weight = 0.16 kg, total_price = 1.39 / 4
 
     - Discount/savings lines (POUPANCA, DESCONTO DIRETO) are skipped
@@ -108,6 +108,11 @@ class ContinenteParser(BaseParser):
     # because weight tokens only appear as part of a full qty line, never alone.
     _RE_PRICE_ONLY = re.compile(r"^\d+[,\.]\d+$")
 
+    # ⚠  DORMANT — not used in the active parsing pipeline (2026-05 raw_name refactor).
+    # Kept as a ready-made tool if weight stripping is ever re-enabled.
+    # Only referenced by the dormant _strip_weight_from_name() override below.
+    # PLANNED REMOVAL: will be deleted in the same future refactoring as _strip_weight_from_name.
+    #
     # Matches a weight+unit token anywhere inside a product name.
     # Deliberately broader than BaseParser.extract_weight_from_name to also
     # find tokens like "1KG" (no space between number and unit).
@@ -459,9 +464,17 @@ class ContinenteParser(BaseParser):
             # Extract weight from the product name (e.g. "70G" in "CARCACA PORTUGUESA 70G").
             weight = self.extract_weight_from_name(name_raw)
 
-            # Strip the weight token from the name so raw_name stays clean.
-            clean_name = self._strip_weight_from_name(name_raw)
-            clean_name = self.clean_product_name(clean_name)
+            # DESIGN DECISION: preserve the weight token in raw_name.
+            # Different package sizes of the same product (e.g. "ARROZ 500G" vs
+            # "ARROZ 1KG") are now treated as distinct rows in the products table,
+            # using (raw_name, store) as the unique key.
+            # See CONTEXT.md §raw_name policy for full rationale.
+            #
+            # TO SWITCH BACK (strip weight token from raw_name):
+            #   Replace the two lines below with:
+            #       clean_name = self._strip_weight_from_name(name_raw)
+            #       clean_name = self.clean_product_name(clean_name)
+            clean_name = self.clean_product_name(name_raw)
 
             # price_unit = unit_price / weight  (€ per kg).
             # Only computable when a weight was found; otherwise leave None.
@@ -530,9 +543,23 @@ class ContinenteParser(BaseParser):
             quantity = int(nxwg_match.group(1))
             weight = self.normalise_weight(nxwg_match.group(2) + nxwg_match.group(3))
 
-            # Remove the NxWG token from the name.
-            name_stripped = self._RE_NxWG_IN_NAME.sub("", name_part)
-            clean_name = self.clean_product_name(name_stripped)
+            # Strip the NxWG multiplier (e.g. "3*"), preserving the per-unit
+            # weight token (e.g. "90G") in raw_name.
+            # Rationale: the quantity (N) is encoded in the N emitted ParsedItems;
+            # the weight token distinguishes different package sizes as distinct SKUs.
+            # See CONTEXT.md §raw_name policy for full rationale.
+            #
+            # ╔══════════════════════════════════════════════════════════════════╗
+            # ║  ⚠  DORMANT ALTERNATIVE — preserve full NxWG token in raw_name  ║
+            # ║  (original 2026-05 design; rolled back 2026-05-19)             ║
+            # ║  Decision may be revisited. To re-activate:                   ║
+            # ║    Replace the three lines below with:                        ║
+            # ║        clean_name = self.clean_product_name(name_part)        ║
+            # ╚══════════════════════════════════════════════════════════════════╝
+            nxwg_weight_only = self._RE_NxWG_IN_NAME.sub(
+                lambda m: m.group(2) + m.group(3), name_part
+            )
+            clean_name = self.clean_product_name(nxwg_weight_only)
 
             per_unit_price = self.round_half_up(total_price / quantity, decimals=4)
 
@@ -554,8 +581,15 @@ class ContinenteParser(BaseParser):
 
         # No NxWG → single-unit item.
         weight = self.extract_weight_from_name(name_part)
-        name_stripped = self._strip_weight_from_name(name_part)
-        clean_name = self.clean_product_name(name_stripped)
+
+        # DESIGN DECISION: preserve the weight token in raw_name.
+        # See the NxWG block above and CONTEXT.md §raw_name policy for full rationale.
+        #
+        # TO SWITCH BACK (strip weight token from raw_name):
+        #   Replace the two lines below with:
+        #       name_stripped = self._strip_weight_from_name(name_part)
+        #       clean_name    = self.clean_product_name(name_stripped)
+        clean_name = self.clean_product_name(name_part)
 
         price_unit: Optional[float] = None
         if weight:
@@ -576,18 +610,25 @@ class ContinenteParser(BaseParser):
         Remove a standalone weight token (e.g. "400G", "800 GR", "1KG") from
         a product name string.
 
-        WHY a dedicated method instead of relying on clean_product_name:
-            clean_product_name() is intentionally non-destructive beyond
-            whitespace and trailing punctuation. Removing a weight token
-            changes the semantic content of the name, so it belongs in a
-            separate, explicitly named step that the caller opts into.
+        ╔════════════════════════════════════════════════════════════════════╗
+        ║  ⚠  DORMANT — NOT CALLED IN THE ACTIVE PARSING PIPELINE  ⚠       ║
+        ║                                                                    ║
+        ║  This is a Continente-specific OVERRIDE of BaseParser's method    ║
+        ║  of the same name. It uses the class-level _RE_WEIGHT_IN_NAME     ║
+        ║  regex (also dormant) instead of a locally compiled one.          ║
+        ║                                                                    ║
+        ║  As of the 2026-05 raw_name refactor, weight tokens are           ║
+        ║  PRESERVED in raw_name. See BaseParser._strip_weight_from_name()  ║
+        ║  for the full dormancy rationale, re-activation instructions,     ║
+        ║  and planned removal notice.                                       ║
+        ╚════════════════════════════════════════════════════════════════════╝
 
         Args:
             name: Product name string potentially containing a weight token.
 
         Returns:
             Name string with the weight token removed and excess whitespace
-            collapsed.  Returns the original string unchanged if no weight
+            collapsed. Returns the original string unchanged if no weight
             token is found.
 
         Examples:
@@ -596,8 +637,7 @@ class ContinenteParser(BaseParser):
             "MANGA"                         → "MANGA"
         """
         # Remove the weight token (number + optional space + unit).
-        # The regex is the same as _RE_WEIGHT_IN_NAME but we need to also
-        # capture the optional leading space so we don't leave double spaces.
+        # Uses _RE_WEIGHT_IN_NAME (also dormant — see class-level comment).
         cleaned = self._RE_WEIGHT_IN_NAME.sub("", name)
         # Collapse any double spaces created by the removal.
         return " ".join(cleaned.split())

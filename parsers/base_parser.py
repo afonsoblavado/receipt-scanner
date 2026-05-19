@@ -264,8 +264,14 @@ class BaseParser(ABC):
             NxWG pattern has been processed, that case is handled separately.
 
         Args:
-            name: Raw product name string from OCR, already stripped of the NxWG token
-                  if one was present.
+            name: Raw product name string from OCR. As of the 2026-05 raw_name
+                  refactor, this may still contain NxWG tokens (e.g. "4X160G")
+                  or NU tokens (e.g. "6U") — neither conflicts with this method:
+                  - NxWG: the caller's NxWG check runs before this method, so
+                    only the single-unit path (no NxWG found) ever reaches here.
+                  - NU:   the NU pattern uses a unit suffix of 'U', which is not
+                    in the accepted weight units (KG|G|GR|GRS|ML|L), so '6U'
+                    will not be matched as a weight token.
 
         Returns:
             Weight in kg per unit, or None if no standalone weight token found in name.
@@ -296,16 +302,39 @@ class BaseParser(ABC):
         Remove a standalone weight token (e.g. "400G", "800 GR", "1KG") from
         a product name string.
 
-        WHY a dedicated shared method (not inside each parser):
-            Both Continente and Pingo Doce need to strip weight tokens after
-            extracting them. Centralising the logic avoids duplication and
-            ensures both parsers handle the same edge cases (tokens mid-name,
-            spaced units like "800 GR") identically.
-
-        WHY separate from clean_product_name:
-            clean_product_name() is intentionally non-destructive beyond
-            whitespace and punctuation. Removing a weight token changes the
-            semantic content of the name, so it is an explicit opt-in step.
+        ╔════════════════════════════════════════════════════════════════════╗
+        ║  ⚠  DORMANT — NOT CALLED IN THE ACTIVE PARSING PIPELINE  ⚠       ║
+        ║                                                                    ║
+        ║  As of the 2026-05 raw_name refactor, weight tokens are            ║
+        ║  PRESERVED in raw_name so that different package sizes of the      ║
+        ║  same product (e.g. "400G" vs "1KG") are stored as distinct         ║
+        ║  rows in the products table, keeping (raw_name, store) a valid     ║
+        ║  unique key.                                                        ║
+        ║                                                                    ║
+        ║  This method is kept as dormant utility code for two reasons:      ║
+        ║    1. Ready-made implementation if stripping is re-enabled later.  ║
+        ║    2. Its logic is still exercised by direct unit tests, keeping   ║
+        ║       the regex behaviour documented and verified.                 ║
+        ║                                                                    ║
+        ║  TO RE-ACTIVATE (switch back to stripping behavior):              ║
+        ║    In every parsing code site that currently contains the comment  ║
+        ║    "# DESIGN DECISION: preserve ... token", replace:             ║
+        ║                                                                    ║
+        ║       clean_name = self.clean_product_name(name_part)             ║
+        ║                                                                    ║
+        ║    with:                                                           ║
+        ║                                                                    ║
+        ║       name_stripped = self._strip_weight_from_name(name_part)     ║
+        ║       clean_name    = self.clean_product_name(name_stripped)      ║
+        ║                                                                    ║
+        ║    Note: NxWG multiplier stripping and NU stripping are already     ║
+        ║    active in the store-specific parsers (re-enabled 2026-05-19).  ║
+        ║    Only standalone weight token stripping remains dormant.         ║
+        ║                                                                    ║
+        ║  PLANNED REMOVAL: this method and all references to it will be    ║
+        ║  deleted in a future refactoring once the raw_name policy is      ║
+        ║  confirmed stable across all production receipts.                 ║
+        ╚════════════════════════════════════════════════════════════════════╝
 
         Args:
             name: Product name string potentially containing a weight token.
@@ -357,14 +386,15 @@ class BaseParser(ABC):
         name = " ".join(name.upper().split())
 
         # Strip trailing OCR punctuation artifacts.
-        # WHY include '.':
-        #   Pingo Doce product names like "CAPS BUONDI DESC.10U" leave a trailing
-        #   period after the NU token is stripped ("CAPS BUONDI DESC."). A trailing
-        #   period is never a meaningful part of a product name as stored in the DB.
         # WHY include '(', ')', '[', ']', '-', ',':
         #   Continente receipts occasionally end a product name with a stray '('
         #   (OCR artefact of a price/code printed immediately after the name).
-        name = re.sub(r"[\(\)\[\]\-,\.]+$", "", name).rstrip()
+        # WHY NOT include '.':
+        #   A trailing period from an abbreviated name segment (e.g. "DESC." in
+        #   "CAPS BUONDI DESC.") is semantically meaningful and must be preserved.
+        #   NU tokens ("10U", "6U") are explicitly stripped before this method is
+        #   called, so there are no trailing-dot OCR artefacts to clean here.
+        name = re.sub(r"[\(\)\[\]\-,]+$", "", name).rstrip()
 
         return name
 
