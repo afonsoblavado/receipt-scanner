@@ -86,6 +86,10 @@ class ProcessingResult:
         error:          Human-readable error message if success is False. None on success.
         store:          Store identifier string if detected, else None.
         receipt_date:   Date parsed from the receipt, if available.
+        skipped:        True when the user aborted the receipt during the
+                        interactive review step. Distinct from success=False
+                        caused by a genuine pipeline failure so the summary
+                        can display skipped receipts separately.
     """
     image_path: Path
     success: bool
@@ -93,6 +97,92 @@ class ProcessingResult:
     error: Optional[str] = None
     store: Optional[str] = None
     receipt_date: Optional[date] = None
+    skipped: bool = False
+
+
+@dataclass
+class ParsedReceipt:
+    """
+    Intermediate data container produced by parse_receipt() and consumed by:
+      1. review/reviewer.py  — displays items for human inspection.
+      2. commit_receipt()    — writes the receipt and items to the database.
+
+    WHY THIS TYPE EXISTS (AND IS SEPARATE FROM ProcessingResult):
+        ProcessingResult is the FINAL outcome — a summary of what happened
+        after the full pipeline (including DB write) completed.
+        ParsedReceipt is the INTERMEDIATE state — parsed items that have not
+        yet been persisted.
+
+        Keeping them separate creates a clean seam where any UI (terminal
+        Rich table, Textual editor, Streamlit page, FastAPI endpoint) can sit
+        between parsing and storage without touching the pipeline on either
+        side. Today that UI is the Rich confirm step in review/reviewer.py;
+        in Phase 2 it will be an editable table.
+
+    Fields:
+        image_path:    Path to the receipt image file.
+        store:         Store identifier string (e.g. 'continente').
+        receipt_date:  Purchase date parsed from the receipt.
+        receipt_create: Validated ReceiptCreate ready for the DB insert.
+        items:         List of ParsedItem objects produced by the parser.
+        receipt_total: Grand total extracted from the receipt via
+                       parse_total(), or None if not available. Used by
+                       the review step to show a match / mismatch indicator.
+    """
+    image_path: Path
+    store: str
+    receipt_date: date
+    receipt_create: ReceiptCreate
+    items: list[ParsedItem]
+    receipt_total: Optional[float] = None
+
+    @property
+    def computed_total(self) -> float:
+        """
+        Sum of all parsed item total_prices, rounded to 2 decimal places.
+
+        WHY ROUNDED:
+            Floating-point addition of many item prices can accumulate tiny
+            IEEE 754 errors (e.g. 0.1 + 0.2 ≠ 0.3 exactly). Rounding at
+            2 d.p. gives a display-stable number that matches the cent-level
+            precision on the receipt without losing meaningful accuracy.
+        """
+        return round(sum(item.total_price for item in self.items), 2)
+
+    @property
+    def total_match_status(self) -> Optional[bool]:
+        """
+        Whether the computed total matches the receipt's printed total.
+
+        Returns:
+            True  — totals agree within \u00b10.02 €.
+            False — totals differ by more than the tolerance.
+            None  — receipt total could not be extracted (parse_total()
+                     returned None); comparison is impossible.
+
+        WHY ±0.02 TOLERANCE:
+            NxWG and NU items are split into N rows, each with a per-unit
+            price rounded to 4 d.p. Summing N such rows can produce a total
+            that differs from the receipt's displayed 2 d.p. total by a small
+            fraction of a cent per item. Two cents is generous enough to
+            absorb harmless rounding accumulation across a typical receipt
+            while still catching real problems (a missing item, a mis-parsed
+            price) that would produce differences of 10 cents or more.
+        """
+        if self.receipt_total is None:
+            return None
+        return abs(self.computed_total - self.receipt_total) <= 0.02
+
+    @property
+    def warned_items(self) -> list[tuple[int, ParsedItem]]:
+        """
+        Items that carry at least one warning, as (1-based index, item) pairs.
+
+        The 1-based index matches the row number shown in the review table,
+        so the reviewer can refer to "Row 3" and the user knows exactly which
+        table row to look at.
+        """
+        return [(i + 1, item) for i, item in enumerate(self.items) if item.warnings]
 
 
 def detect_store(ocr_text: str) -> Optional[type[BaseParser]]:
@@ -191,30 +281,37 @@ def collect_image_paths(inputs: list[str | Path]) -> list[Path]:
     return deduped
 
 
-def process_receipt(image_path: str | Path) -> ProcessingResult:
+def parse_receipt(
+    image_path: str | Path,
+) -> tuple[Optional["ParsedReceipt"], Optional[ProcessingResult]]:
     """
-    Run the full pipeline for a single receipt image.
+    Run OCR → store detection → parsing for a single receipt image.
 
-    Pipeline steps:
-        1. OCR       — extract raw text from the image
-        2. Detection — identify the store from the text
-        3. Parsing   — extract structured line items and date
-        4. Storage   — save receipt + purchases to the database
+    This is the FIRST HALF of the two-step pipeline:
+        parse_receipt()  → inspect / review ParsedReceipt
+        commit_receipt() → write ParsedReceipt to the database
 
-    Each step that can fail is wrapped individually so the error message is as specific as possible (e.g. "OCR failed" vs "date parsing failed").
+    WHY SPLIT FROM commit_receipt():
+        The review step (review/reviewer.py) sits between the two halves.
+        A UI, test, or automation layer can inspect the ParsedReceipt
+        without touching the database at all. Today that UI is the Rich
+        terminal table; in Phase 2 it will be an editable table (Textual
+        or Streamlit). Neither phase requires any change to this function
+        or commit_receipt() — the seam is already here.
 
     This function never raises.
-    All exceptions are caught and returned as a ProcessingResult with success=False.
-    This is intentional: main.py's loop should never be interrupted by a single bad image.
+    All pipeline failures are caught and returned as a ProcessingResult
+    with success=False so the caller's loop is never interrupted.
 
     Args:
         image_path: Path to the receipt image file.
 
     Returns:
-        ProcessingResult describing what happened.
+        On success : (ParsedReceipt, None)
+        On failure : (None, ProcessingResult with success=False)
     """
     image_path = Path(image_path)
-    logger.info("--- Processing: %s ---", image_path.name)
+    logger.info("--- Parsing: %s ---", image_path.name)
 
     # ------------------------------------------------------------------
     # Step 1: OCR
@@ -222,7 +319,7 @@ def process_receipt(image_path: str | Path) -> ProcessingResult:
     try:
         ocr_result: OcrResult = extract_text_from_image(image_path)
     except OCRError as exc:
-        return ProcessingResult(
+        return None, ProcessingResult(
             image_path=image_path,
             success=False,
             error=f"OCR failed: {exc}",
@@ -234,7 +331,7 @@ def process_receipt(image_path: str | Path) -> ProcessingResult:
     parser_class = detect_store(ocr_result.text)
 
     if parser_class is None:
-        return ProcessingResult(
+        return None, ProcessingResult(
             image_path=image_path,
             success=False,
             error="Could not identify store from receipt. Check OCR output.",
@@ -243,22 +340,25 @@ def process_receipt(image_path: str | Path) -> ProcessingResult:
     parser: BaseParser = parser_class(ocr_result.text)
 
     # ------------------------------------------------------------------
-    # Step 3: Parse date and line items
+    # Step 3: Parse date
     # ------------------------------------------------------------------
     try:
         receipt_date = parser.parse_date()
     except (NotImplementedError, ValueError) as exc:
-        return ProcessingResult(
+        return None, ProcessingResult(
             image_path=image_path,
             success=False,
             store=parser.store,
             error=f"Date parsing failed: {exc}",
         )
 
+    # ------------------------------------------------------------------
+    # Step 4: Parse line items
+    # ------------------------------------------------------------------
     try:
         purchases: list[ParsedItem] = parser.parse_items()
     except NotImplementedError as exc:
-        return ProcessingResult(
+        return None, ProcessingResult(
             image_path=image_path,
             success=False,
             store=parser.store,
@@ -266,7 +366,7 @@ def process_receipt(image_path: str | Path) -> ProcessingResult:
             error=f"Item parsing not yet implemented: {exc}",
         )
     except Exception as exc:
-        return ProcessingResult(
+        return None, ProcessingResult(
             image_path=image_path,
             success=False,
             store=parser.store,
@@ -275,7 +375,7 @@ def process_receipt(image_path: str | Path) -> ProcessingResult:
         )
 
     if not purchases:
-        return ProcessingResult(
+        return None, ProcessingResult(
             image_path=image_path,
             success=False,
             store=parser.store,
@@ -284,57 +384,144 @@ def process_receipt(image_path: str | Path) -> ProcessingResult:
         )
 
     # ------------------------------------------------------------------
-    # Step 4: Save receipt + purchases in a single atomic transaction.
+    # Step 5: Grand total (non-fatal — failure here does not abort parsing).
     #
-    # WHY ONE CALL INSTEAD OF TWO:
-    #   Splitting the write across save_receipt() + save_purchases() meant
-    #   that a failure between them left an orphaned receipt row. The
-    #   combined call gives us all-or-nothing semantics and removes the
-    #   need to mutate Pydantic objects post-construction — the repository
-    #   attaches receipt_id, date, and store internally when assembling
-    #   each PurchaseCreate from the parser's ParsedItem output.
+    # WHY NON-FATAL:
+    #   parse_total() is an enhancement for the review step, not a core
+    #   pipeline requirement. If it fails (e.g. OCR garbled the total line),
+    #   the review step simply shows "receipt total not available" and the
+    #   user can still confirm or abort based on the items table alone.
+    # ------------------------------------------------------------------
+    receipt_total: Optional[float] = None
+    try:
+        receipt_total = parser.parse_total()
+    except Exception as exc:
+        logger.warning(
+            "[%s] parse_total() raised unexpectedly — total check disabled. Error: %s",
+            parser.store,
+            exc,
+        )
+
+    # ------------------------------------------------------------------
+    # Step 6: Assemble ReceiptCreate.
     #
-    # WHY image_path.as_posix():
+    # WHY image_path.resolve().as_posix():
     #   resolve() on Windows produces backslash paths that are invalid
     #   when the same database is later read inside a Linux container.
     #   Forward slashes are valid on every OS and keep the stored path
     #   portable across the host ↔ Docker boundary.
     # ------------------------------------------------------------------
-    try:
-        receipt_create = ReceiptCreate(
-            store=parser.store,
-            date=receipt_date,
-            ocr_text=ocr_result.text,
-            image_path=image_path.resolve().as_posix(),
-        )
-        receipt_id, count = save_receipt_with_items(receipt_create, purchases)
+    receipt_create = ReceiptCreate(
+        store=parser.store,
+        date=receipt_date,
+        ocr_text=ocr_result.text,
+        image_path=image_path.resolve().as_posix(),
+    )
 
+    return ParsedReceipt(
+        image_path=image_path,
+        store=parser.store,
+        receipt_date=receipt_date,
+        receipt_create=receipt_create,
+        items=purchases,
+        receipt_total=receipt_total,
+    ), None
+
+
+def commit_receipt(parsed: "ParsedReceipt") -> ProcessingResult:
+    """
+    Write a pre-parsed receipt and its items to the database.
+
+    This is the SECOND HALF of the two-step pipeline:
+        parse_receipt()  → ParsedReceipt (no DB write)
+        commit_receipt() → ProcessingResult (writes to DB)
+
+    WHY SEPARATE FROM parse_receipt():
+        See parse_receipt() docstring. The review step sits between the two.
+        commit_receipt() only ever sees a ParsedReceipt that the user (or
+        auto-confirm logic) has already approved.
+
+    This function never raises.
+    All DB failures are caught and returned as ProcessingResult(success=False).
+
+    Args:
+        parsed: A ParsedReceipt produced by parse_receipt().
+
+    Returns:
+        ProcessingResult with success=True and purchases_saved count on
+        success, or success=False with an error message on DB failure.
+    """
+    # ------------------------------------------------------------------
+    # Single atomic transaction: receipt row + all purchase rows.
+    #
+    # WHY ONE CALL INSTEAD OF TWO:
+    #   Splitting the write across save_receipt() + save_purchases() meant
+    #   that a failure between them left an orphaned receipt row. The
+    #   combined call gives us all-or-nothing semantics — the repository
+    #   attaches receipt_id, date, and store internally when assembling
+    #   each PurchaseCreate from the ParsedItem list.
+    # ------------------------------------------------------------------
+    try:
+        receipt_id, count = save_receipt_with_items(parsed.receipt_create, parsed.items)
     except DuplicateReceiptError as exc:
         return ProcessingResult(
-            image_path=image_path,
+            image_path=parsed.image_path,
             success=False,
-            store=parser.store,
-            receipt_date=receipt_date,
+            store=parsed.store,
+            receipt_date=parsed.receipt_date,
             error=f"Duplicate receipt: {exc}",
         )
     except Exception as exc:
         return ProcessingResult(
-            image_path=image_path,
+            image_path=parsed.image_path,
             success=False,
-            store=parser.store,
-            receipt_date=receipt_date,
+            store=parsed.store,
+            receipt_date=parsed.receipt_date,
             error=f"Database save failed: {exc}",
         )
 
     logger.info(
         "Saved %d purchase(s) from %s receipt dated %s (receipt_id=%d).",
-        count, parser.store, receipt_date, receipt_id,
+        count, parsed.store, parsed.receipt_date, receipt_id,
     )
 
     return ProcessingResult(
-        image_path=image_path,
+        image_path=parsed.image_path,
         success=True,
         purchases_saved=count,
-        store=parser.store,
-        receipt_date=receipt_date,
+        store=parsed.store,
+        receipt_date=parsed.receipt_date,
     )
+
+
+def process_receipt(image_path: str | Path) -> ProcessingResult:
+    """
+    Run the full pipeline for a single receipt image with no review step.
+
+    This is a convenience wrapper that chains parse_receipt() →
+    commit_receipt() with no human-in-the-loop step between them.
+
+    WHY THIS WRAPPER STILL EXISTS:
+        1. Backward compatibility — any code that already calls
+           process_receipt() continues to work without changes.
+        2. Unattended / automated use — when review is disabled (via
+           --no-review or RECEIPT_NO_REVIEW=1), main.py calls this directly
+           instead of managing the two-step flow itself.
+
+    For interactive use (with the review step), main.py calls
+    parse_receipt() and commit_receipt() directly, with review_receipt()
+    from review/reviewer.py in between.
+
+    This function never raises.
+    All exceptions are caught and returned as ProcessingResult(success=False).
+
+    Args:
+        image_path: Path to the receipt image file.
+
+    Returns:
+        ProcessingResult describing the full pipeline outcome.
+    """
+    parsed, failure = parse_receipt(image_path)
+    if failure is not None:
+        return failure
+    return commit_receipt(parsed)

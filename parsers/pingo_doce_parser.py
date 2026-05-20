@@ -164,6 +164,20 @@ class PingoDoceParser(BaseParser):
         r"\b(?P<dmy>\d{2}/\d{2}/\d{4})|(?P<iso>\d{4}-\d{2}-\d{2})\b"
     )
 
+    # Matches a 'Total' line in the Resumo section.
+    # Two observed variants: "Total   34,72" and "TOTAL   34,72".
+    # Anchored to the start of the stripped line via .match() so that
+    # a product description containing the word 'total' is never confused
+    # with the summary line.
+    # WHY _RE_TOTAL_A_PAGAR instead of a broader ^Total\b match:
+    #   Pingo Doce receipts contain several "Total" lines in the Resumo section:
+    #       "TOTAL"           — pre-discount subtotal
+    #       "TOTAL POUPANÇA"  — total savings
+    #       "TOTAL A PAGAR"   — final amount the customer actually paid
+    #   A broad match would pick up the pre-discount subtotal first.
+    #   Targeting "TOTAL A PAGAR" directly gives us the correct value.
+    _RE_TOTAL_A_PAGAR = re.compile(r"^TOTAL\s+A\s+PAGAR\b", re.IGNORECASE)
+
     # ------------------------------------------------------------------
     # Public interface (required by BaseParser ABC)
     # ------------------------------------------------------------------
@@ -197,6 +211,48 @@ class PingoDoceParser(BaseParser):
             f"[{self.store}] No date found in receipt text. "
             "Expected DD/MM/YYYY or YYYY-MM-DD somewhere in the text."
         )
+
+    def parse_total(self) -> Optional[float]:
+        """
+        Extract the grand total from the 'TOTAL A PAGAR' line.
+
+        Pingo Doce receipts have two observed OCR layouts for this line:
+            Single-line : "TOTAL A PAGAR  48,90"
+            Two-line    : "TOTAL A PAGAR"
+                          "48,90"
+
+        WHY TARGET 'TOTAL A PAGAR' SPECIFICALLY:
+            The Resumo section contains multiple 'Total' lines:
+                'TOTAL'          — pre-discount subtotal
+                'TOTAL POUPANÇA' — total savings
+                'TOTAL A PAGAR'  — final amount actually paid
+            A broad ^Total match would return the pre-discount subtotal.
+            'TOTAL A PAGAR' is the value the user sees on the payment terminal.
+
+        Strategy: scan for the first line matching _RE_TOTAL_A_PAGAR.
+        Try the last token on that line (single-line layout), then fall back
+        to the first token of the next line (two-line layout).
+
+        Returns:
+            Grand total in euros as a float, or None if not found or neither
+            token yields a parseable price.
+        """
+        for i, line in enumerate(self.lines):
+            if self._RE_TOTAL_A_PAGAR.match(line.strip()):
+                tokens = line.split()
+                # Try same-line price (single-line layout).
+                # The label alone has 3 tokens: TOTAL A PAGAR — a 4th would be the price.
+                price = self.normalise_price(tokens[-1]) if len(tokens) >= 4 else None
+                if price is not None:
+                    return price
+                # Same-line price not found — try the next line (two-line layout).
+                if i + 1 < len(self.lines):
+                    next_tokens = self.lines[i + 1].split()
+                    if next_tokens:
+                        price = self.normalise_price(next_tokens[0])
+                        if price is not None:
+                            return price
+        return None
 
     def parse_items(self) -> list[ParsedItem]:
         """
@@ -438,17 +494,20 @@ class PingoDoceParser(BaseParser):
 
             # Always compute price_unit from total/weight using exact Decimal arithmetic.
             # The receipt's stated rate (unit_price) is used only as a sanity check.
+            item_warnings: list[str] = []
             price_unit: Optional[float] = None
             if weight:
                 price_unit = self.compute_price_unit(total_price, weight)
 
                 # If computed rate deviates >10% from stated rate, flag a possible OCR error.
+                # flag_item_warning() logs the concern AND returns the message so it can
+                # be attached to the ParsedItem for display in the review table.
                 if abs(price_unit - unit_price) / unit_price > 0.10:
-                    self.log_parse_warning(
+                    item_warnings.append(self.flag_item_warning(
                         qty_match.group(0),
-                        f"computed price_unit {price_unit} differs >10% from "
-                        f"receipt's stated rate {unit_price} — possible OCR error",
-                    )
+                        f"computed €/kg {price_unit:.2f} differs >10% from "
+                        f"receipt's stated rate {unit_price:.2f} — possible OCR error",
+                    ))
 
             return [
                 ParsedItem(
@@ -457,6 +516,7 @@ class PingoDoceParser(BaseParser):
                     weight=weight,
                     price_unit=price_unit,
                     weight_from_name=False,  # weight is a till measurement (decimal kg from receipt line)
+                    warnings=item_warnings,
                 )
             ]
 

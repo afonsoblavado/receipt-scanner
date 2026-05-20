@@ -75,6 +75,11 @@ class _MinimalParser(BaseParser):
     def parse_date(self) -> date:
         raise NotImplementedError("_MinimalParser.parse_date is not implemented")
 
+    def parse_total(self) -> None:
+        # No total line exists in synthetic test text; returning None is the
+        # correct "not available" signal (see BaseParser.parse_total docstring).
+        return None
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # FIXTURE HELPERS

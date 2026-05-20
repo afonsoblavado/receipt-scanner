@@ -130,6 +130,34 @@ class BaseParser(ABC):
         """
         pass
 
+    @abstractmethod
+    def parse_total(self) -> Optional[float]:
+        """
+        Extract the receipt grand total from the OCR text.
+
+        The grand total is the final amount charged to the customer as
+        printed on the receipt (e.g. "TOTAL A PAGAR  34,72" on Continente,
+        "Total  34,72" on Pingo Doce).
+
+        It is used by the review step (review/reviewer.py) to verify that
+        the sum of all parsed item prices matches the receipt's own printed
+        total — the strongest correctness signal available without comparing
+        against an external data source.
+
+        WHY ABSTRACT AND NOT A DEFAULT None RETURN:
+            Making this method abstract ensures every store parser explicitly
+            addresses total extraction. A new parser that cannot reliably
+            extract the total should still implement the method and return
+            None — that is a valid, intentional signal ("not available")
+            rather than a silent omission inherited from a base-class default.
+
+        Returns:
+            Grand total in euros as a float, or None if the total line
+            cannot be found or reliably parsed (e.g. OCR garbled the line,
+            or this particular receipt variant does not print a grand total).
+        """
+        pass
+
     # ------------------------------------------------------------------
     # Shared utilities — available to all subclasses via self or super().
     # These are NOT abstract: subclasses inherit them as-is.
@@ -489,3 +517,49 @@ class BaseParser(ABC):
             reason,
             line,
         )
+
+    def flag_item_warning(self, line: str, reason: str) -> str:
+        """
+        Log a concern about a PARSED item and return the message for display.
+
+        Unlike log_parse_warning() — which is called when a line is DROPPED
+        and no ParsedItem is produced — this method is for items that ARE
+        emitted but where something looks suspicious (e.g. the computed €/kg
+        deviates significantly from the receipt's stated rate).
+
+        WHY BOTH LOG AND RETURN:
+            log_parse_warning() only writes to the rotating log file. That
+            is sufficient for skip events: you never see the dropped line in
+            the UI so the log is the only record.
+            flag_item_warning() must also return the message so the caller
+            can append it to ParsedItem.warnings. Without the return value
+            the concern would reach the log file but never reach the human
+            reviewing the terminal table — the exact silent-failure mode this
+            whole review step is designed to prevent.
+
+        WHAT THE CALLER DOES WITH THE RETURN VALUE:
+            item_warnings: list[str] = []
+            ...
+            if <suspicion check>:
+                item_warnings.append(self.flag_item_warning(qty_line, reason))
+            return [ParsedItem(..., warnings=item_warnings)]
+
+        Args:
+            line:   The raw OCR content (qty line, price block, etc.) that
+                    triggered the concern. Included in the log entry for
+                    post-hoc debugging but NOT in the returned string —
+                    the review table already shows the item, so repeating
+                    the raw OCR content inline would add noise.
+            reason: Human-readable explanation of what looks suspicious.
+                    This is what the user reads in the review table.
+
+        Returns:
+            The reason string, ready to append to ParsedItem.warnings.
+        """
+        logger.warning(
+            "[%s] Item concern — %s | Content: %r",
+            self.store,
+            reason,
+            line,
+        )
+        return reason

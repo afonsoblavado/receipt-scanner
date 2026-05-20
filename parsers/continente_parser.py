@@ -167,6 +167,48 @@ class ContinenteParser(BaseParser):
             "Expected a DD/MM/YYYY pattern on the 'Nro:FS ...' invoice line."
         )
 
+    def parse_total(self) -> Optional[float]:
+        """
+        Extract the grand total from the 'TOTAL A PAGAR' line.
+
+        Continente receipts appear in two OCR layouts:
+            Single-line : "TOTAL A PAGAR   71,15"
+            Two-line    : "TOTAL A PAGAR"
+                          "71,15"
+
+        Strategy: find the first line that starts with "TOTAL A PAGAR"
+        (case-insensitive).  Try the last token on that line first (single-
+        line layout).  If it is not a parseable price, try the first token
+        of the next line (two-line layout).
+
+        Returns:
+            Grand total in euros as a float, or None if neither token
+            yields a parseable price.
+        """
+        for i, line in enumerate(self.lines):
+            if line.strip().upper().startswith("TOTAL A PAGAR"):
+                tokens = line.split()
+                # WHY TWO-LINE FALLBACK:
+                #   Some Continente receipts keep the price on the same line
+                #   ("TOTAL A PAGAR  71,15"), while others — confirmed in OCR
+                #   output — emit the label and the price on consecutive lines:
+                #       "TOTAL A PAGAR"
+                #       "71,15"
+                #   We try the same-line token first, then fall back to the
+                #   very next line so both layouts are handled without branching
+                #   by receipt variant.
+                price = self.normalise_price(tokens[-1]) if tokens else None
+                if price is not None:
+                    return price
+                # Same-line price not found — try the next line.
+                if i + 1 < len(self.lines):
+                    next_tokens = self.lines[i + 1].split()
+                    if next_tokens:
+                        price = self.normalise_price(next_tokens[0])
+                        if price is not None:
+                            return price
+        return None
+
     def parse_items(self) -> list[ParsedItem]:
         """
         Parse all purchased items from the Continente receipt.
@@ -420,6 +462,7 @@ class ContinenteParser(BaseParser):
             # stated rate on the receipt is rounded to 2 d.p. and can differ slightly
             # from the true per-kg price — computing it ourselves ensures consistency
             # with how we derive price_unit for all other item patterns.
+            item_warnings: list[str] = []
             price_unit: Optional[float] = None
             if weight:
                 price_unit = self.compute_price_unit(total_price, weight)
@@ -427,12 +470,14 @@ class ContinenteParser(BaseParser):
                 # Sanity-check: if the computed price_unit deviates more than 10%
                 # from the receipt's stated rate, something is likely mis-parsed
                 # (e.g. OCR read a weight or price incorrectly).
+                # flag_item_warning() logs the concern AND returns the message so
+                # it can be attached to the ParsedItem for display in the review table.
                 if abs(price_unit - unit_price) / unit_price > 0.10:
-                    self.log_parse_warning(
+                    item_warnings.append(self.flag_item_warning(
                         qty_match.group(0),
-                        f"computed price_unit {price_unit} differs >10% from "
-                        f"receipt's stated rate {unit_price} — possible OCR error",
-                    )
+                        f"computed €/kg {price_unit:.2f} differs >10% from "
+                        f"receipt's stated rate {unit_price:.2f} — possible OCR error",
+                    ))
 
             return [
                 ParsedItem(
@@ -441,6 +486,7 @@ class ContinenteParser(BaseParser):
                     weight=weight,
                     price_unit=price_unit,
                     weight_from_name=False,  # weight is a till measurement (decimal kg from receipt line)
+                    warnings=item_warnings,
                 )
             ]
         else:

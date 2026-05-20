@@ -48,7 +48,15 @@ import pandas as pd
 
 from database.db import init_db
 from database.repository import get_all_purchases, propagate_product_enrichment
-from batch.processor import process_receipt, collect_image_paths, ProcessingResult
+from batch.processor import (
+    parse_receipt,
+    commit_receipt,
+    process_receipt,
+    collect_image_paths,
+    ProcessingResult,
+    ParsedReceipt,
+)
+from review.reviewer import review_receipt
 
 
 # ---------------------------------------------------------------------------
@@ -177,6 +185,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
 
     parser.add_argument(
+        "--no-review",
+        action="store_true",
+        default=False,
+        dest="no_review",
+        help=(
+            "Skip the interactive review step and save all successfully "
+            "parsed receipts directly to the database without asking for "
+            "confirmation. Equivalent to setting RECEIPT_NO_REVIEW=1 in "
+            "the environment. Useful for scripted or automated runs."
+        ),
+    )
+
+    parser.add_argument(
         "--export",
         action="store_true",
         help=(
@@ -201,15 +222,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
 # Command handlers
 # ---------------------------------------------------------------------------
 
-def handle_processing(inputs: list[str]) -> None:
+def handle_processing(inputs: list[str], no_review: bool = False) -> None:
     """
     Handle receipt processing for one or more files or folders.
 
-    Collects all image paths from the given inputs, processes each one through the full pipeline (OCR → parse → store), and prints a detailed summary of results.
+    Collects all image paths from the given inputs, then for each image:
+      1. parse_receipt()  — OCR + store detection + parsing (no DB write).
+      2. review_receipt() — Rich terminal table for human inspection.
+                            Skipped when no_review=True, RECEIPT_NO_REVIEW=1
+                            env var is set, or stdout is not a TTY.
+      3. commit_receipt() — writes to DB only if the user confirmed (or
+                            auto-confirm is active).
+
+    Results (saved / skipped / failed) are printed as a summary table at
+    the end.
 
     Args:
-        inputs: List of file path strings and/or folder path strings,
-                exactly as received from argparse.
+        inputs:    List of file path strings and/or folder path strings,
+                   exactly as received from argparse.
+        no_review: True when --no-review was passed on the command line.
+                   Forwarded to review_receipt() which combines it with
+                   env-var and TTY detection to decide whether to show
+                   the review table.
     """
     image_paths = collect_image_paths(inputs)
 
@@ -224,7 +258,39 @@ def handle_processing(inputs: list[str]) -> None:
 
     results: list[ProcessingResult] = []
     for image_path in image_paths:
-        result = process_receipt(image_path)
+
+        # ------------------------------------------------------------------
+        # Step 1: Parse (OCR + detection + items — no DB write).
+        # ------------------------------------------------------------------
+        parsed, failure = parse_receipt(image_path)
+        if failure is not None:
+            results.append(failure)
+            continue
+
+        # ------------------------------------------------------------------
+        # Step 2: Review — show Rich table and ask for confirmation.
+        #
+        # review_receipt() returns True (confirm) or False (abort).
+        # When auto-confirm is active it returns True immediately without
+        # displaying anything.
+        # ------------------------------------------------------------------
+        confirmed = review_receipt(parsed, auto_confirm=no_review)
+
+        if not confirmed:
+            results.append(ProcessingResult(
+                image_path=image_path,
+                success=False,
+                store=parsed.store,
+                receipt_date=parsed.receipt_date,
+                skipped=True,
+                error="Aborted by user during review",
+            ))
+            continue
+
+        # ------------------------------------------------------------------
+        # Step 3: Commit — write to DB only after the user confirmed.
+        # ------------------------------------------------------------------
+        result = commit_receipt(parsed)
         results.append(result)
 
     _print_processing_summary(results)
@@ -324,7 +390,8 @@ def _print_processing_summary(results: list[ProcessingResult]) -> None:
     """
     total = len(results)
     succeeded = [r for r in results if r.success]
-    failed = [r for r in results if not r.success]
+    skipped   = [r for r in results if r.skipped]
+    failed    = [r for r in results if not r.success and not r.skipped]
     total_purchases = sum(r.purchases_saved for r in succeeded)
 
     divider = "─" * 55
@@ -341,13 +408,17 @@ def _print_processing_summary(results: list[ProcessingResult]) -> None:
                 f"{str(r.receipt_date):<12}  "
                 f"{r.purchases_saved} items"
             )
+        elif r.skipped:
+            store_str = r.store or ""
+            print(f"  ◉  {filename:<30}  {store_str:<12}  skipped during review")
         else:
             print(f"  ✗  {filename:<30}  {r.error}")
 
     print(divider)
     print(
         f"  Total: {total} processed — "
-        f"{len(succeeded)} succeeded, "
+        f"{len(succeeded)} saved, "
+        f"{len(skipped)} skipped, "
         f"{len(failed)} failed, "
         f"{total_purchases} purchases saved."
     )
@@ -399,7 +470,7 @@ def main() -> None:
         arg_parser.print_help()
         sys.exit(0)
 
-    handle_processing(all_inputs)
+    handle_processing(all_inputs, no_review=args.no_review)
 
 
 if __name__ == "__main__":

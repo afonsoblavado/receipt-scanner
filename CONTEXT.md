@@ -61,6 +61,7 @@ No product name normalisation or categorisation at parse time — categories are
 | pydantic-settings | Settings management | Replaces python-dotenv, type-safe config loading |
 | pytest | Testing | Standard Python testing framework |
 | pandas | CSV export utility | Simple and powerful |
+| Rich 14.0.0 | Terminal UI (review step) | Renders formatted tables and panels; auto-detects colour/Jupyter support |
 | Docker + Compose | Containerisation | Developer wants to learn Docker properly |
 | SQLite | Database (MVP) | Simple, file-based, easy to migrate later |
 
@@ -86,6 +87,7 @@ SQLAlchemy==2.0.49
 pydantic==2.13.3
 pydantic-settings==2.14.0
 pandas==3.0.2
+rich==14.0.0
 pytest==9.0.3
 ```
 
@@ -130,20 +132,25 @@ receipt-scanner/
 │   ├── continente_parser.py
 │   ├── lidl_parser.py          (empty stub — deliberately deferred)
 │   └── pingo_doce_parser.py
+├── review/
+│   ├── __init__.py
+│   └── reviewer.py             (Rich terminal review step; display_receipt_table + review_receipt)
 ├── rs/                         (virtual environment — not committed)
 └── tests/
     ├── __init__.py
 │   ├── test_deskew.py              (26 tests — all passing)
 │   ├── test_deskew_integration.py  (5 tests — guarded with @pytest.mark.integration)
 │   ├── test_layout.py              (13 tests — all passing)
+│   ├── test_parse_total.py         (29 tests — all passing)
 │   ├── test_parsers.py             (90 tests — all passing)
+│   ├── test_reviewer.py            (47 tests — all passing)
     └── fixtures/
         ├── continente_column_layout.txt
         ├── continente_example.txt
         └── pingo_doce_example.txt
 ```
 
-Total unit tests: **129** (all passing). Run with: `rs\Scripts\python.exe -m pytest tests/ -m "not integration" -v`
+Total unit tests: **205** (all passing). Run with: `rs\Scripts\python.exe -m pytest tests/ -m "not integration" -v`
 
 5 integration tests guarded with `@pytest.mark.integration` — skipped automatically unless `GOOGLE_APPLICATION_CREDENTIALS` is set, safe for offline CI. Run with: `pytest -m integration -v`
 
@@ -241,7 +248,7 @@ This is consistent with `BaseParser.compute_price_unit()` which uses the same `D
 
 When the receipt explicitly states a unit price (e.g. `1,015 X 2,49  2,53`), the calculated value is compared against the stated value. If the difference exceeds 10%, a WARNING is logged.
 
-**Warning business rule:** warnings are logged with `log_parse_warning()` but do **not** prevent an item from being saved. All `ParsedItem` objects returned by `parse_items()` are written to the database. The 10% sanity check on unit price emits a WARNING at `DEBUG` level so deviations are visible in the log, but the item is still persisted. Lines that cannot be parsed at all produce no `ParsedItem` (they are silently skipped), so there is no concept of a "flagged item" in the data.
+**Warning business rule:** the 10% sanity check on unit price calls `flag_item_warning()` which logs the concern AND attaches the reason string to `ParsedItem.warnings`. The item is still saved to the database. In the review step, items with non-empty `warnings` are highlighted in yellow in the terminal table, and a warnings panel shows the full message below the table. Lines that cannot be parsed at all produce no `ParsedItem` (they are silently skipped); `log_parse_warning()` is called for those.
 
 Discount lines (`POUPANCA`, `DESCONTO DIRETO`) are skipped. The adjacent item price is stored as printed. Discounts are not tracked per item.
 
@@ -254,9 +261,12 @@ python main.py receipt.jpg
 python main.py img1.jpg img2.jpg img3.jpg
 python main.py --batch data/receipts/
 python main.py --batch data/receipts/ img1.jpg
+python main.py --no-review receipt.jpg
 python main.py --export
 python main.py --enrich
 ```
+
+`--no-review` skips the interactive confirm step and writes all successfully parsed receipts directly to the database. Equivalent to setting `RECEIPT_NO_REVIEW=1` in the environment. Useful for scripted or automated runs.
 
 ---
 
@@ -289,13 +299,23 @@ Layout reconstruction        ocr/layout.py
 Store detection              batch/processor.py
      ↓
 Parser                       parsers/<store>_parser.py
-     ↓  list[ParsedItem]
-Repository                   database/repository.py
+     ↓  ParsedReceipt (items + grand total + receipt metadata — no DB write)
+Review step                  review/reviewer.py  (display_receipt_table → confirm/abort prompt)
+     ↓  bool (confirmed=True / aborted=False)
+Repository                   database/repository.py  (only reached on confirmed)
      ↓  PurchaseCreate (assembled internally)
 SQLAlchemy ORM               database/db.py
      ↓
 SQLite / PostgreSQL
 ```
+
+**Key architectural decision — parse → review → commit split:**
+
+The pipeline is split into two functions with the review step sitting between them:
+- `parse_receipt()` — OCR + store detection + parsing → `ParsedReceipt` (no DB write)
+- `commit_receipt()` — writes `ParsedReceipt` to the database
+
+This creates a clean seam where any UI (terminal Rich table today; Textual TUI or Streamlit page in the future) can inspect and optionally edit the parsed data before anything is persisted. `process_receipt()` is kept as a thin backward-compatible wrapper that calls both in sequence with no review.
 
 **Deskewing integration point:** `extract_text_from_image()` in `vision_client.py` reads the image from disk, deskews it in memory, and sends the corrected JPEG bytes to the Vision API. The public signature of `extract_text_from_image()` is unchanged. `OcrResult` is **not** extended with `DeskewResult` — deskewing is a preprocessing detail fully contained inside `vision_client.py`; tilt measurements are logged at `DEBUG` level via the `ocr.deskew` logger and do not need to cross a layer boundary.
 
@@ -313,7 +333,7 @@ Deskewing runs on the raw image bytes before sending to the Vision API. This is 
 
 **Key architectural decision — `ParsedItem` as parser output:**
 
-Parsers return `list[ParsedItem]`, not `list[PurchaseCreate]`. `PurchaseCreate` requires `receipt_id` (DB-generated) and `date`/`store` (receipt-level context the parser cannot know). `ParsedItem` carries only what the parser genuinely knows: `raw_name`, `total_price`, `weight`, `price_unit`. The repository assembles `PurchaseCreate` objects internally after the receipt row is saved and its id is available. This keeps the parser contract honest and `PurchaseCreate` validation strict.
+Parsers return `list[ParsedItem]`, not `list[PurchaseCreate]`. `PurchaseCreate` requires `receipt_id` (DB-generated) and `date`/`store` (receipt-level context the parser cannot know). `ParsedItem` carries only what the parser genuinely knows: `raw_name`, `total_price`, `weight`, `price_unit`, and `warnings` (structured concerns for the review step). The repository assembles `PurchaseCreate` objects internally after the receipt row is saved and its id is available. This keeps the parser contract honest and `PurchaseCreate` validation strict.
 
 ---
 
@@ -479,9 +499,11 @@ Fields (all have documented valid ranges in the source):
 
 Seven Pydantic models:
 
-**`ParsedItem`** — Intermediate type produced by parsers and consumed by the repository. Contains only item-level facts: `raw_name`, `total_price`, `weight`, `price_unit`, `weight_from_name`. No `receipt_id`, `date`, or `store`. This is the parser-to-repository contract.
+**`ParsedItem`** — Intermediate type produced by parsers and consumed by the repository and review step. Contains only item-level facts: `raw_name`, `total_price`, `weight`, `price_unit`, `weight_from_name`, `warnings`. No `receipt_id`, `date`, or `store`. This is the parser-to-repository contract.
 
 `weight_from_name: bool` — `True` when `weight` was extracted from a token embedded in the product name (e.g. `400G`, `1KG`, NxWG `4X160G`). These are canonical per-unit package weights. The repository uses this flag to auto-populate `products.weight` at receipt processing time (only if currently `NULL`). `False` for till measurements (decimal kg from the receipt qty/price line, e.g. CLEMENTINA 1.015 kg), NU-only tokens, or items with no weight.
+
+`warnings: list[str] = []` — Human-readable messages attached by the parser when a parsed item looks suspicious (e.g. computed €/kg deviates >10% from the receipt's stated rate). Pydantic copies the default on each instantiation, so all `ParsedItem` instances get their own independent list. The review step surfaces these in the terminal table as yellow-highlighted rows and a warnings panel. An item with warnings is still saved to the database.
 
 **`ReceiptCreate` / `ReceiptRead`** — Receipt metadata. `store` validator normalises to lowercase and enforces the supported set: `{"continente", "pingo_doce", "lidl", "elcorteingles"}`. `image_path` validator rejects empty strings. `ocr_text: str | None = None` — stores the fully-processed OCR string (deskewed + Vision + coordinate-reconstructed); `None` only for receipts scanned before this field was introduced.
 
@@ -600,6 +622,7 @@ Abstract base class. `store: str = ""` class attribute. `__init__` takes `ocr_te
 **Abstract methods** (subclasses must implement):
 - `parse_items() → list[ParsedItem]`
 - `parse_date() → date`
+- `parse_total() → Optional[float]` — extract the receipt grand total (the final amount charged to the customer, e.g. from `"TOTAL A PAGAR"` line). Returns the value as a float, or `None` if the total line cannot be found or parsed. Made abstract (not a base-class default) so every store parser explicitly addresses total extraction — a `None` return is a valid, intentional signal rather than a silent omission.
 
 **Shared regex constants** (class-level; inherited by all subclasses):
 
@@ -625,7 +648,15 @@ Abstract base class. `store: str = ""` class attribute. `__init__` takes `ocr_te
 
 - **`is_section_header(line) → bool`** — returns `True` for empty lines, separator lines (dashes/equals), and lines containing only digits and punctuation (totals, codes). Subclasses can override and call `super()` to add store-specific patterns.
 
-- **`log_parse_warning(line, reason) → None`** — logs a consistently formatted warning for lines that could not be parsed. Consistent format makes systematic failures easy to grep in logs.
+- **`log_parse_warning(line, reason) → None`** — logs a consistently formatted warning for lines that could not be parsed. Used for DROPPED lines — lines where no `ParsedItem` is produced.
+
+- **`flag_item_warning(line, reason) → str`** — logs a concern about a PARSED item and **returns the reason string** so the caller can attach it to `ParsedItem.warnings`. Different from `log_parse_warning()` in two ways: (1) the item is still emitted, not dropped; (2) the return value is needed to surface the concern in the review table. Pattern of use:
+  ```python
+  item_warnings: list[str] = []
+  if <suspicion check>:
+      item_warnings.append(self.flag_item_warning(qty_line, reason))
+  return [ParsedItem(..., warnings=item_warnings)]
+  ```
 
 ---
 
@@ -672,6 +703,14 @@ The short form of Pattern 1 (`5 X 0,20` with total on a third line) is also hand
 - `_RE_NxWG_IN_NAME` — `NxWG` embedded qty+weight token (`4X160G`, `3*90G`); uses `\b` word boundaries (Continente weight tokens are always cleanly delimited)
 - `_RE_DATE` — `DD/MM/YYYY`
 - `_RE_SKIP_LINE` — discount/savings lines
+
+**`parse_total()` — grand total extraction:**
+
+Scans all lines for the first that starts with `"TOTAL A PAGAR"` (case-insensitive). Handles two OCR layouts:
+- Single-line: `"TOTAL A PAGAR  71,15"` — last token on the label line is the price.
+- Two-line: `"TOTAL A PAGAR"` / `"71,15"` — price is on the next line (observed in real OCR output).
+
+Tries the same-line token first, then falls back to the first token of the next line. Returns `None` if neither yields a parseable price.
 
 ---
 
@@ -724,6 +763,15 @@ Both comma (`1,29`) and period (`1.29`) decimal separators are accepted in price
 - `_RE_NxWG_IN_NAME` — modified NxWG regex without trailing `\b` and with `(?<!\d)` leading boundary (needed because brand suffixes are glued to weight tokens: e.g. `4X170GPD`)
 - `_RE_NU_IN_NAME` — `NU` unit-count token (`10U`, `6U`)
 - `_RE_DATE` — named-group alternation: `(?P<dmy>\d{2}/\d{2}/\d{4})|(?P<iso>\d{4}-\d{2}-\d{2})` — matches either `DD/MM/YYYY` or `YYYY-MM-DD`
+- `_RE_TOTAL_A_PAGAR` — `^TOTAL\s+A\s+PAGAR\b` (case-insensitive). Replaced the previous broad `^Total\b` regex (`_RE_TOTAL_LINE`) because the Pingo Doce `Resumo` section contains three distinct `Total` lines (`TOTAL` = pre-discount subtotal, `TOTAL POUPANÇA` = savings, `TOTAL A PAGAR` = final amount paid). A broad match would return the wrong value. `_RE_TOTAL_A_PAGAR` targets only the final charged amount.
+
+**`parse_total()` — grand total extraction:**
+
+Scans for the first line matching `_RE_TOTAL_A_PAGAR`. Handles two OCR layouts:
+- Single-line: `"TOTAL A PAGAR  48,90"` — 4th+ token is the price.
+- Two-line: `"TOTAL A PAGAR"` / `"48,90"` — price is on the next line (observed in real OCR output).
+
+Tries the same-line token first (only considered a price if there are ≥4 tokens, since the label alone is 3 tokens), then falls back to the first token of the next line. Returns `None` if neither yields a parseable price.
 
 ---
 
@@ -739,42 +787,107 @@ El Corte Inglés is in the validator's supported store set (`"elcorteingles"`) a
 
 ---
 
+### `review/__init__.py` — COMPLETE
+
+Package marker. Exposes `review_receipt` at package level for clean imports.
+
+---
+
+### `review/reviewer.py` — COMPLETE
+
+Interactive terminal review step — the human-in-the-loop gate between parsing and the database write.
+
+**WHY THIS MODULE EXISTS:**
+Two classes of silent errors are caught here before they corrupt the database:
+1. **OCR cross-contamination** — a price from one item lands on the name line of the next item. The parser accepts the composite line. A human scanning the table catches it immediately.
+2. **Parser-level concerns** — e.g. a computed €/kg deviates >10% from the receipt's stated rate. These are attached to `ParsedItem.warnings` and highlighted in the table.
+
+**Phase 1 scope (current):** read-only. The user sees the table and either confirms (save) or aborts (skip). No per-item editing.
+
+**Phase 2 migration path (future — per-item editing):** the seam is already defined; adding an editable review UI requires changes to exactly **three files** and nothing else in the pipeline:
+- `review/reviewer.py` — change `review_receipt()` return type from `bool` to `tuple[bool, list[ParsedItem]]`; add the editing UI (Textual TUI, Streamlit page, or FastAPI endpoint) between the display step and the confirm prompt; return the user-modified items list alongside the bool.
+- `batch/processor.py` — update `handle_processing()` to unpack the new return value and forward the modified `items` list to `commit_receipt()` instead of `parsed.items`.
+- `main.py` — no public signature changes; `handle_processing()` absorbs the updated return value internally.
+
+The OCR pipeline, all parsers, `ParsedReceipt`, `commit_receipt()`, the entire database layer, and all existing tests of those layers are untouched.
+
+**`_console = Console()`** — module-level Rich singleton. One instance avoids interleaved/garbled output from multiple `Console()` calls in the same process.
+
+**`display_receipt_table(parsed: ParsedReceipt) → None`** — display-only half of the review step. Renders in order:
+1. **Header panel** — store name, purchase date, image filename.
+2. **Items table** — one row per `ParsedItem`: `#`, raw name, weight (kg), total (€), €/kg, `⚠` indicator. Yellow row style for items with warnings.
+3. **Summary line** — item count · warning count · total check (`MATCH ✓` / `MISMATCH ✗` / `not available`), colour-coded.
+4. **Warnings panel** — full warning messages for all flagged items; only rendered when at least one warning exists.
+
+Extracted from `review_receipt()` as a standalone public function so Jupyter notebook cells can call the display logic without triggering the blocking `console.input()` prompt.
+
+**`review_receipt(parsed, *, auto_confirm=False) → bool`** — full review step: calls `_should_auto_confirm()`, then `display_receipt_table()`, then `_console.input()` prompt. Returns `True` (confirmed / auto-confirmed) or `False` (aborted / `KeyboardInterrupt` / `EOFError`).
+
+**`_should_auto_confirm(cli_flag: bool) → bool`** — review bypass is **already fully implemented** via three independent mechanisms. Any single one is sufficient; they are evaluated in priority order (first truthy wins):
+
+| Mechanism | How to use | Best for |
+|---|---|---|
+| Env variable | `RECEIPT_NO_REVIEW=1` in `.env` or Docker Compose | Persistent toggle baked into the deployment config — no command-line change needed across runs |
+| CLI flag | `python main.py --no-review receipt.jpg` | One-off automated or scripted runs where you control the invocation |
+| Auto-detection | stdout is not a TTY (piped output, CI, log redirect) | Safety net — engages automatically; prevents a blocking prompt from hanging a non-interactive process |
+
+The three layers exist because each addresses a different deployment context: env var suits Docker/CI where the command is fixed; the CLI flag suits shell scripts; TTY detection catches the case where neither was explicitly set.
+
+Returns `True` if review should be bypassed. When `True`, `review_receipt()` logs the decision at `INFO` level and returns `True` without rendering anything.
+
+---
+
 ### `batch/processor.py` — COMPLETE
 
 **`SUPPORTED_EXTENSIONS`** = `{".jpg", ".jpeg", ".png"}`
 
 **`STORE_IDENTIFIERS: dict[str, type[BaseParser]]`** — maps OCR header strings to parser classes. Currently: `"CONTINENTE"` → `ContinenteParser`, `"PINGO DOCE"` → `PingoDoceParser`. Adding a new store: one entry here + one new parser class; nothing else changes (open/closed principle).
 
-**`ProcessingResult`** — `@dataclass`. Fields: `image_path`, `success`, `purchases_saved`, `error`, `store`, `receipt_date`. Returned by every `process_receipt()` call whether success or failure.
+**`ProcessingResult`** — `@dataclass`. Fields: `image_path`, `success`, `purchases_saved`, `error`, `store`, `receipt_date`, `skipped`. `skipped=True` when the user aborted during the interactive review step — distinct from `success=False` caused by a genuine pipeline failure, so the CLI summary can display them separately with a different symbol (`◎`).
+
+**`ParsedReceipt`** — `@dataclass`. Intermediate container produced by `parse_receipt()` and consumed by the review step and `commit_receipt()`. Fields: `image_path`, `store`, `receipt_date`, `receipt_create`, `items`, `receipt_total`. Computed properties:
+- `computed_total` — `round(sum(item.total_price for item in items), 2)`. Rounded to 2 d.p. to absorb harmless IEEE 754 accumulation.
+- `total_match_status → True | False | None` — `True` when `|computed_total − receipt_total| ≤ 0.02€`, `False` when the gap is larger, `None` when `receipt_total` is `None`. The ±0.02€ tolerance absorbs harmless rounding from NxWG/NU per-unit splits without masking real mis-parses (≥10₢ gap).
+- `warned_items → list[tuple[int, ParsedItem]]` — items that carry at least one warning, as (1-based row index, item) pairs. The row index matches the review table display so users can reference `"Row 3"`.
 
 **`detect_store(ocr_text) → type[BaseParser] | None`** — scans first 20 lines (uppercased) for any key in `STORE_IDENTIFIERS`. Uses substring match (`in`) not exact equality — store name may appear with extra text on the same line. Returns parser class or `None`.
 
 **`collect_image_paths(inputs) → list[Path]`** — resolves mixed file/folder inputs, filters by `SUPPORTED_EXTENSIONS`, deduplicates via `p.resolve()`. Non-recursive folder scan — receipts are a flat collection.
 
-**`process_receipt(image_path) → ProcessingResult`** — orchestrates the full pipeline. Never raises. All exceptions caught and returned as `ProcessingResult(success=False)`. Steps:
+**`parse_receipt(image_path) → tuple[ParsedReceipt | None, ProcessingResult | None]`** — first half of the two-step pipeline. Never raises; all failures returned as `ProcessingResult(success=False)`. Steps:
 1. OCR via `extract_text_from_image()` → `OcrResult`
-2. Store detection: `detect_store(ocr_result.text)` — scans the first 20 lines for a known store identifier
-3. Parse: `parser_class(ocr_result.text)`. If the date is not found, the pipeline returns `ProcessingResult(success=False)` — there is no fallback date in production.
-4. Assemble `ReceiptCreate` with `ocr_text=ocr_result.text`
-5. Call `save_receipt_with_items()`.
+2. Store detection → parser class
+3. Date parsing → `receipt_date`
+4. Item parsing → `list[ParsedItem]`
+5. Grand total extraction via `parse_total()` → `receipt_total` (non-fatal; `None` on failure)
+6. Assemble `ReceiptCreate` and `ParsedReceipt`
 
-Handles `DuplicateReceiptError` as a named failure mode. Stores `image_path.resolve().as_posix()` for cross-platform path safety.
+Returns `(ParsedReceipt, None)` on success or `(None, ProcessingResult(success=False))` on failure.
+
+**`commit_receipt(parsed: ParsedReceipt) → ProcessingResult`** — second half of the pipeline. Calls `save_receipt_with_items()` in a single atomic transaction. Never raises. Returns `ProcessingResult(success=True)` with `purchases_saved` count, or `ProcessingResult(success=False)` with error message.
+
+**`process_receipt(image_path) → ProcessingResult`** — thin backward-compatible wrapper: calls `parse_receipt()` then `commit_receipt()` with no review step. Kept so external callers and tests that import this function do not need to change.
 
 ---
 
 ### `main.py` — COMPLETE
 
-Imports: `init_db`, `get_all_purchases`, `propagate_product_enrichment`, `process_receipt`, `collect_image_paths`, `ProcessingResult`. No direct repository or schema imports beyond what's needed.
+Imports: `init_db`, `get_all_purchases`, `propagate_product_enrichment`, `parse_receipt`, `commit_receipt`, `process_receipt`, `collect_image_paths`, `ProcessingResult`, `ParsedReceipt` from `batch.processor`; `review_receipt` from `review.reviewer`. No direct repository or schema imports beyond what's needed.
 
-**`setup_logging()`** — called once in `main()` before any other code runs. Two handlers: `StreamHandler` (INFO → terminal), `RotatingFileHandler` (DEBUG → `logs/receipt-scanner.log`, 5 MB cap, 3 backups).
+**`setup_logging()`** — called once in `main()` before any other code runs. Two handlers: `StreamHandler` (INFO → terminal), `RotatingFileHandler` (DEBUG → `logs/receipt-scanner.log`, 5 MB cap, 3 backups).
 
-**`build_arg_parser()`** — returns configured `ArgumentParser`. Positional `inputs` (`nargs="*"`), `--batch FOLDER`, `--export`, `--enrich`.
+**`build_arg_parser()`** — returns configured `ArgumentParser`. Positional `inputs` (`nargs="*"`), `--batch FOLDER`, `--no-review`, `--export`, `--enrich`. `--no-review` sets `dest="no_review"`, `action="store_true"` — forwarded to `review_receipt()` as `auto_confirm=no_review`.
 
-**`handle_processing()`**, **`handle_export()`**, **`handle_enrich()`** — one handler per CLI mode. `handle_export()` uses pandas to write a timestamped CSV to `data/exports/` (filename includes datetime, prevents overwrites). `handle_enrich()` calls `propagate_product_enrichment()` and prints the updated count.
+**`handle_processing(inputs, no_review=False)`** — three-step loop:
+1. `parse_receipt(image_path)` — OCR + store detection + parsing (no DB write).
+2. `review_receipt(parsed, auto_confirm=no_review)` — shows Rich table; returns `True` (confirmed) or `False` (aborted). Returns `True` immediately without displaying anything when auto-confirm is active.
+3. `commit_receipt(parsed)` — writes to DB only if confirmed. Aborted receipts are recorded as `ProcessingResult(skipped=True, error="Aborted by user during review")`.
 
-**`_print_processing_summary()`** — terminal summary table after batch processing. Shows per-file status (✓/✗), store, date, item count, and a totals line.
+**`handle_export()`**, **`handle_enrich()`** — unchanged. `handle_export()` writes a timestamped CSV to `data/exports/`. `handle_enrich()` calls `propagate_product_enrichment()` and prints the updated count.
 
-**`main()`** — `setup_logging()` → `init_db()` → parse args → route to handler. `--export` and `--enrich` are standalone (return early). Processing inputs are merged from both positional args and `--batch` before passing to `collect_image_paths()`.
+**`_print_processing_summary(results)`** — terminal summary table. Per-file status symbols: `✓` (saved), `◎` (skipped during review), `✗` (pipeline failure). Totals line: `N processed — N saved, N skipped, N failed, N purchases saved`.
+
+**`main()`** — `setup_logging()` → `init_db()` → parse args → route to handler. `--export` and `--enrich` are standalone (return early). Processing inputs merged from both positional args and `--batch`; `args.no_review` forwarded to `handle_processing()`.
 
 ---
 
@@ -787,7 +900,7 @@ Imports: `init_db`, `get_all_purchases`, `propagate_product_enrichment`, `proces
 - `BaseParser` utility methods tested in isolation so failures point clearly at `base_parser.py`.
 - Expected values derived by running real parsers against real OCR output and recording actual output — not derived by hand.
 
-**`_MinimalParser`** — minimal concrete subclass of `BaseParser` defined inside the test file. Used solely to exercise shared utility methods. Lets `BaseParser` tests remain independent of any store-specific parser.
+**`_MinimalParser`** — minimal concrete subclass of `BaseParser` defined inside the test file. Used solely to exercise shared utility methods. Implements all three abstract methods (`parse_items()`, `parse_date()`, `parse_total()`) as stubs that return empty/None. Lets `BaseParser` tests remain independent of any store-specific parser.
 
 **Fixture helpers:**
 - `_read_fixture(filename)` — reads from `tests/fixtures/`
@@ -803,6 +916,60 @@ Imports: `init_db`, `get_all_purchases`, `propagate_product_enrichment`, `proces
 **`TestContinenteColumnLayout`** (6 tests): Tests the post-reconstruction text produced for a two-column Continente receipt. Uses `continente_column_layout.txt` fixture — a receipt where right-column prices have been correctly placed on the same line as their quantity expressions (as reconstruction produces). Covers: item count (1), price on same line as qty (1), weighted item with price_unit (1), DESCONTO skip (1), full `parse_items()` list (1), date extraction (1).
 
 **`TestWeightFromName`** (15 tests): Verifies that `ParsedItem.weight_from_name` is `True` exactly when weight was extracted from a token in the product name, and `False` in all other cases. Continente cases (6): NxWG token `3*90G` (1), standalone `50G` in name (1), `1KG` in name with price on next line (1), Pattern 2 full form till weight (1), Pattern 2 short form till weight (1), no weight at all (1). Pingo Doce cases (9): standalone `150G` (1), weight glued to brand code `PD400G` (1), NxWG `4X170GPD` (1), standalone `170G` with next-line price (1), inline till weight (1), short-form till weight (1), NU-only no weight (1), no weight (1), NU × integer qty no weight (1).
+
+---
+
+### `tests/test_parse_total.py` — COMPLETE
+
+29 tests for `ContinenteParser.parse_total()` and `PingoDoceParser.parse_total()`. All passing. Run with: `pytest tests/test_parse_total.py -v`
+
+**Test strategy:** Uses synthetic OCR text snippets rather than relying solely on the fixture files. Synthetic texts are minimal and document precisely which layout each test exercises. Both fixture files produce `None` from `parse_total()` due to their specific layout — this is expected and documented with dedicated test classes; real receipts with `"TOTAL A PAGAR"` immediately followed by the price on the next line are handled correctly by the two-line fallback.
+
+**One-gap limitation documented:** The two-line fallback checks only `lines[i+1]`. If a non-price line (e.g. `"Cartao Credito"`) sits between the label and the price, `parse_total()` returns `None`. This is the actual behaviour for `continente_example.txt` and is explicitly tested and explained in `TestContinenteParseTotalFixture`.
+
+**`TestContinenteParseTotalInlineLayout`** (6 tests): Inline layout `"TOTAL A PAGAR  71,15"` — comma decimal, case-insensitive label, leading whitespace on label line, surrounding item context.
+
+**`TestContinenteParseTotalTwoLineLayout`** (4 tests): Two-line layout `"TOTAL A PAGAR"` / `"71,15"` — different values, whole euros, item lines preceding the label.
+
+**`TestContinenteParseTotalNotFound`** (6 tests): No label, partial label (`"TOTAL"` alone), `"TOTAL POUPANCA"`, price on third line (documents the one-gap limit), label as last line, empty text.
+
+**`TestContinenteParseTotalFixture`** (1 test): Real `continente_example.txt` → `None` because `"Cartao Credito"` sits between the label and the price — one-gap limitation in action.
+
+**`TestPingoDoceParseTotalTwoLineLayout`** (3 tests): Two-line layout with surrounding `"TOTAL"` and `"TOTAL POUPANÇA"` lines that must be skipped; verifies only `"TOTAL A PAGAR"` is matched.
+
+**`TestPingoDoceParseTotalInlineLayout`** (3 tests): Inline ≥4-token layout; also confirms that a 3-token-only label line correctly falls back to the next line rather than misreading `"PAGAR"` as a price.
+
+**`TestPingoDoceParseTotalNotFound`** (5 tests): No label, `"TOTAL"` alone, `"TOTAL POUPANÇA"`, label as last line, empty text.
+
+**`TestPingoDoceParseTotalFixture`** (1 test): Real `pingo_doce_example.txt` → `None` because the fixture has no `"TOTAL A PAGAR"` line at all.
+
+---
+
+### `tests/test_reviewer.py` — COMPLETE
+
+47 tests for `ParsedReceipt` computed properties (`computed_total`, `total_match_status`, `warned_items`), `_should_auto_confirm()`, and `review_receipt()`. All passing. Run with: `pytest tests/test_reviewer.py -v`
+
+**Test strategy:**
+- `ParsedReceipt` properties are pure computed logic — minimal instances built directly from `_make_receipt()` / `_make_item()` helpers; no OCR or parser involved.
+- `_should_auto_confirm()` is tested by controlling env vars with `monkeypatch` and patching `review.reviewer.sys` (the `sys` module reference inside `reviewer.py`) so each test controls `sys.stdout.isatty()` independently of pytest's own stdout capture.
+- `review_receipt()` is tested in two groups: auto-confirm paths (no user input) and interactive paths (full mock stack: `review.reviewer.sys`, `display_receipt_table`, `_console.input`, `_console.print`).
+- Uses `unittest.mock.patch` / `patch.object` throughout — no `pytest-mock` dependency.
+
+**Test helpers (module-level):**
+- `_make_item(raw_name, total_price, warnings)` — minimal `ParsedItem` factory.
+- `_make_receipt(items, receipt_total, store)` — minimal `ParsedReceipt` factory using a fixed fake path and date.
+
+**`TestParsedReceiptComputedTotal`** (6 tests): Single item, multiple items summed correctly, empty list → `0.0`, floating-point accumulation rounded correctly (`0.1 + 0.2 → 0.30`), result rounded to 2 d.p., 10-item basket sum.
+
+**`TestParsedReceiptTotalMatchStatus`** (8 tests): `None` when `receipt_total` is `None`; `True` for exact match, positive tolerance (+0.01), negative tolerance (−0.02), exact boundary (0.02); `False` just over tolerance (0.03), large mismatch, reversed mismatch (computed > receipt).
+
+**`TestParsedReceiptWarnedItems`** (7 tests): Empty result when no warnings; 1-based index correct; clean items skipped; non-contiguous positions preserve correct list-position indices; item with multiple warnings appears once in `warned_items`; all items warned returns full list; identity check (returns the same `ParsedItem` object, not a copy).
+
+**`TestShouldAutoConfirm`** (12 tests): Env var `"1"` triggers; `"0"` does not; whitespace around `"1"` stripped correctly; absent env var does not trigger; empty string does not trigger; CLI flag `True` triggers; CLI flag `False` alone does not trigger; non-TTY stdout triggers; is-TTY stdout does not trigger alone; env var takes priority over TTY; all three conditions active; only TTY condition active.
+
+**`TestReviewReceiptAutoConfirmPaths`** (3 tests): `auto_confirm=True` returns `True` and `display_receipt_table` not called; env var `RECEIPT_NO_REVIEW=1` same result; non-TTY stdout same result.
+
+**`TestReviewReceiptInteractivePaths`** (11 tests): Lowercase `"y"` confirms; uppercase `"Y"` confirms (`.strip().lower()` normalisation documented); `"n"` aborts; empty input aborts; `"yes"` aborts (only single letter accepted); non-`y` strings abort; `"  y  "` with surrounding whitespace confirms; `EOFError` caught → `False`; `KeyboardInterrupt` caught → `False`; `display_receipt_table` called exactly once on the interactive path; `display_receipt_table` not called on auto-confirm path.
 
 ---
 

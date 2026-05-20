@@ -123,6 +123,18 @@ class ParsedItem(BaseModel):
     weight: float | None = None
     price_unit: float | None = None
     weight_from_name: bool = False
+    warnings: list[str] = []
+    # WHY list[str] AND NOT A CUSTOM TYPE:
+    #   Warnings are human-readable messages produced by the parser and
+    #   displayed in the review terminal table. A plain list of strings is
+    #   the simplest contract that works for both Phase 1 (terminal display)
+    #   and any future Phase 2 UI (Streamlit cell, FastAPI JSON field). No
+    #   structured metadata is needed at this stage.
+    #
+    # WHY DEFAULT [] IS SAFE HERE (no mutable-default-argument trap):
+    #   Pydantic models copy default values on each instantiation, so all
+    #   ParsedItem instances get their own independent list. This is different
+    #   from a plain Python dataclass where a mutable default is shared.
 
 
 # ──────────────────────────────────────────────────────────────────────────────

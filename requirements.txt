@@ -1,5 +1,6 @@
 # Core dependencies
 annotated-types==0.7.0
+rich==14.0.0
 opencv-python==4.13.0
 asttokens==3.0.1
 certifi==2026.4.22
