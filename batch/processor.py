@@ -31,6 +31,7 @@ from pathlib import Path
 from datetime import date
 
 from ocr.vision_client import extract_text_from_image, OCRError, OcrResult
+from ocr.pdf_extractor import extract_text_from_pdf, PdfExtractionError
 from parsers.continente_parser import ContinenteParser
 from parsers.pingo_doce_parser import PingoDoceParser
 from parsers.base_parser import BaseParser
@@ -40,11 +41,15 @@ from database.repository import save_receipt_with_items, DuplicateReceiptError
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
-# Supported image formats.
+# Supported file formats.
 # WHY A CONSTANT: avoids hardcoding the same list in multiple places.
 # If we add HEIC support later, we change it here only.
+#
+# .pdf is included to support Continente online purchase invoices.
+# PDF files bypass the Google Cloud Vision OCR step and use pdfplumber
+# direct text extraction instead (see ocr/pdf_extractor.py).
 # ---------------------------------------------------------------------------
-SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png"}
+SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".pdf"}
 
 # ---------------------------------------------------------------------------
 # Store identifier strings to look for in the OCR text header.
@@ -217,22 +222,25 @@ def detect_store(ocr_text: str) -> Optional[type[BaseParser]]:
     Scan the OCR text to identify which store the receipt is from.
 
     Strategy: check the first 20 lines for any known store identifier string.
-    Receipts always print the store name near the top, so limiting the scan avoids false positives from product names lower in the receipt (unlikely, but defensive).
+    Receipts always print the store name near the top, so limiting the scan
+    avoids false positives from product names lower in the receipt.
 
     Args:
-        ocr_text: Full OCR output string from vision_client.py.
+        ocr_text:  Full text string from OCR (images) or PDF extraction.
 
     Returns:
-        The parser class to use (e.g. ContinenteParser), or None if no known store identifier was found.
-
-    TODO: confirm identifier strings after seeing real OCR output.
-    The store name may appear with extra text on the same line, so  we use 'in' (substring match) rather than exact equality.
+        The parser class to use (e.g. ContinenteParser), or None if no known
+        store identifier was found in the header.
     """
-    # Only scan the header section of the receipt
+    identifiers = STORE_IDENTIFIERS
+
+    # Only scan the header section of the receipt.
+    # WHY :20 — store name is always near the top; capping the scan avoids
+    # accidental matches on product names that happen to contain a store word.
     header_lines = ocr_text.splitlines()[:20]
     header_text = "\n".join(header_lines).upper()  # normalise case for matching
 
-    for identifier, parser_class in STORE_IDENTIFIERS.items():
+    for identifier, parser_class in identifiers.items():
         if identifier in header_text:
             logger.info("Detected store: %s", identifier)
             return parser_class
@@ -341,19 +349,42 @@ def parse_receipt(
     logger.info("--- Parsing: %s ---", image_path.name)
 
     # ------------------------------------------------------------------
-    # Step 1: OCR
+    # Step 1: Text extraction — OCR for images, direct extraction for PDFs.
+    #
+    # WHY BRANCH HERE AND NOT INSIDE extract_text_from_image:
+    #   extract_text_from_image is a thin wrapper around the Google Cloud
+    #   Vision API and the deskewing + layout-reconstruction pipeline. Making
+    #   it aware of PDFs would give it two unrelated responsibilities (image
+    #   OCR and PDF parsing), which violates the single-responsibility principle
+    #   and would make both code paths harder to test in isolation.
+    #
+    #   Branching here keeps each extractor focused on one input type and
+    #   makes the routing logic visible and explicit in the one place that
+    #   knows the file type: the processor.
     # ------------------------------------------------------------------
-    try:
-        ocr_result: OcrResult = extract_text_from_image(image_path)
-    except OCRError as exc:
-        return None, ProcessingResult(
-            image_path=image_path,
-            success=False,
-            error=f"OCR failed: {exc}",
-        )
+    is_pdf = image_path.suffix.lower() == ".pdf"
+
+    if is_pdf:
+        try:
+            ocr_result: OcrResult = extract_text_from_pdf(image_path)
+        except PdfExtractionError as exc:
+            return None, ProcessingResult(
+                image_path=image_path,
+                success=False,
+                error=f"PDF extraction failed: {exc}",
+            )
+    else:
+        try:
+            ocr_result: OcrResult = extract_text_from_image(image_path)
+        except OCRError as exc:
+            return None, ProcessingResult(
+                image_path=image_path,
+                success=False,
+                error=f"OCR failed: {exc}",
+            )
 
     # ------------------------------------------------------------------
-    # Step 2: Store detection
+    # Step 2: Store detection.
     # ------------------------------------------------------------------
     parser_class = detect_store(ocr_result.text)
 

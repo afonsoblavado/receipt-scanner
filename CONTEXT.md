@@ -8,8 +8,8 @@
 
 A Python CLI tool that:
 
-- Accepts a supermarket receipt image (JPG/PNG)
-- Extracts raw text using Google Cloud Vision OCR
+- Accepts a supermarket receipt image (JPG/PNG) **or a digital PDF invoice** (Continente online orders)
+- Extracts raw text using Google Cloud Vision OCR (images) or pdfplumber direct extraction (PDFs)
 - Applies coordinate-aware line reconstruction to fix two-column layout failures
 - Parses the reconstructed text into structured line items
 - Stores everything in a SQLite database
@@ -62,6 +62,9 @@ No product name normalisation or categorisation at parse time — categories are
 | pytest | Testing | Standard Python testing framework |
 | pandas | CSV export utility | Simple and powerful |
 | Rich 14.0.0 | Terminal UI (review step) | Renders formatted tables and panels; auto-detects colour/Jupyter support |
+| pdfplumber==0.11.9 | PDF text extraction | Zero-config; native Python; preserves text positions; no OCR needed for machine-readable PDFs |
+| pdfminer.six==20251230 | PDF parsing utilities | Dependency of pdfplumber |
+| pypdfium2==5.8.0 | PDF rendering support | Dependency of pdfplumber |
 | Docker + Compose | Containerisation | Developer wants to learn Docker properly |
 | SQLite | Database (MVP) | Simple, file-based, easy to migrate later |
 
@@ -89,6 +92,9 @@ pydantic-settings==2.14.0
 pandas==3.0.2
 rich==14.0.0
 pytest==9.0.3
+pdfminer.six==20251230
+pdfplumber==0.11.9
+pypdfium2==5.8.0
 ```
 
 ---
@@ -125,11 +131,12 @@ receipt-scanner/
 │   ├── __init__.py
 │   ├── deskew.py               (corner-detection deskewing; see IMAGE PREPROCESSING section)
 │   ├── layout.py               (coordinate-aware line reconstruction)
+│   ├── pdf_extractor.py        (pdfplumber-based text extraction for digital PDF invoices)
 │   └── vision_client.py
 ├── parsers/
 │   ├── __init__.py
 │   ├── base_parser.py
-│   ├── continente_parser.py
+│   ├── continente_parser.py    (handles both physical receipts and online PDF invoices)
 │   ├── lidl_parser.py          (empty stub — deliberately deferred)
 │   └── pingo_doce_parser.py
 ├── review/
@@ -138,6 +145,7 @@ receipt-scanner/
 ├── rs/                         (virtual environment — not committed)
 └── tests/
     ├── __init__.py
+│   ├── test_continente_invoice_online_parser.py  (34 tests — all passing)
 │   ├── test_deskew.py              (26 tests — all passing)
 │   ├── test_deskew_integration.py  (5 tests — guarded with @pytest.mark.integration)
 │   ├── test_layout.py              (13 tests — all passing)
@@ -147,12 +155,13 @@ receipt-scanner/
     └── fixtures/
         ├── continente_column_layout.txt
         ├── continente_example.txt
+        ├── continente_invoice_online_example.txt
         └── pingo_doce_example.txt
 ```
 
-Total unit tests: **205** (all passing). Run with: `rs\Scripts\python.exe -m pytest tests/ -m "not integration" -v`
+Total unit tests: **239** (all passing). Run with: `rs\Scripts\python.exe -m pytest tests/ -m "not integration" -v`
 
-> Note: The discount feature added 2026-05 touches 4 existing tests in `test_parsers.py` (updated to assert gross prices + `discount` field for Continente gross_up semantics) but did not change the total test count.
+> Note: The discount feature added 2026-05 touches 4 existing tests in `test_parsers.py` (updated to assert gross prices + `discount` field for Continente gross_up semantics) but did not change the total test count. The PDF invoice feature (2026-05) added 34 new tests in `test_continente_invoice_online_parser.py`.
 
 5 integration tests guarded with `@pytest.mark.integration` — skipped automatically unless `GOOGLE_APPLICATION_CREDENTIALS` is set, safe for offline CI. Run with: `pytest -m integration -v`
 
@@ -298,14 +307,14 @@ python main.py --enrich
 ## ARCHITECTURE LAYERS
 
 ```
-Receipt image
-     ↓
-Image deskewing              ocr/deskew.py  (called inside vision_client.py, before the API call)
-     ↓  deskewed JPEG bytes (internal — DeskewResult logged at DEBUG, not exposed in OcrResult)
+Receipt image (JPG/PNG)                     PDF invoice
+     ↓                                           ↓
+Image deskewing              ocr/deskew.py   pdfplumber extraction   ocr/pdf_extractor.py
+     ↓  deskewed JPEG bytes                      ↓
 OCR (Google Vision)          ocr/vision_client.py
-     ↓  OcrResult(text)
-Layout reconstruction        ocr/layout.py
-     ↓  OcrResult.text
+     ↓  OcrResult(text)                      OcrResult(text)
+Layout reconstruction        ocr/layout.py   (already structured — no reconstruction needed)
+     ↓  OcrResult.text  ←──────────────────────────────────────────────┘
 Store detection              batch/processor.py
      ↓
 Parser                       parsers/<store>_parser.py
@@ -577,6 +586,30 @@ class OcrResult:
 
 ---
 
+### `ocr/pdf_extractor.py` — COMPLETE
+
+Extracts machine-readable text from digital PDF invoices (Continente online orders) via `pdfplumber`. Returns an `OcrResult` — the same type returned by `vision_client.py` — so all downstream layers (store detection, parsers, repository) are completely unaware of the input source.
+
+**WHY THIS MODULE EXISTS:**
+Continente online purchases produce a "Fatura Recibo" PDF sent by email. This PDF has machine-readable embedded text — no OCR is needed. Calling the Vision API on a rendered PDF page would add latency, cost, and accuracy loss (font rendering artefacts). `pdfplumber` extracts the text directly and losslessly.
+
+**`PdfExtractionError`** — domain exception raised when:
+- The file does not exist or cannot be opened by pdfplumber
+- All pages produce empty text (image-only or encrypted PDF not supported)
+
+**`extract_text_from_pdf(pdf_path: str | Path) → OcrResult`** — the only public function.
+1. Opens the PDF with `pdfplumber.open()`.
+2. Calls `page.extract_text()` on every page, collecting non-empty strings.
+3. Joins all page texts with `"\n"` and strips leading/trailing whitespace.
+4. Raises `PdfExtractionError` if the combined text is empty.
+5. Returns `OcrResult(text=combined_text)`.
+
+The `import pdfplumber` statement is deferred inside the function body (not at module level). This keeps startup time fast when running image-only workflows — pdfplumber is not imported unless a PDF is actually being processed.
+
+**Integration point:** `batch/processor.py` checks `image_path.suffix.lower() == ".pdf"` and routes to this function instead of `extract_text_from_image()`.
+
+---
+
 ### `ocr/layout.py` — COMPLETE
 
 ---
@@ -704,7 +737,11 @@ The short form of Pattern 1 (`5 X 0,20` with total on a third line) is also hand
 - `_should_skip_line(line) → bool`
 - `_parse_with_qty_line(name_raw, qty_match, total_override) → list[ParsedItem] | None`
 - `_parse_single_line_item(name_raw) → list[ParsedItem] | None`
-- `_peek_discount_line(section_lines, idx) → tuple[float|None, int]` — checks whether `section_lines[idx]` is a `DESCONTO DIRETO` or `POUPANCA` discount line and returns `(amount, lines_consumed)`. Tries the inline amount first, then falls back to the next line as a standalone price. Returns `(None, 0)` if the line is not a discount header.
+- `_peek_discount_line(section_lines, idx) → tuple[float|None, int]` — checks whether `section_lines[idx]` is any Continente discount line and returns `(amount, lines_consumed)`. Three formats are handled in priority order:
+  1. `Desconto/Poupanca <amount>` (online invoice PDF) — amount always inline; checked first
+  2. `DESCONTO DIRETO [amount]` (physical receipt) — inline amount or next-line fallback
+  3. `POUPANCA [amount]` (physical receipt) — same two-layout strategy
+  Returns `(None, 0)` if the line matches none of these patterns.
 
 **Regex constants (compiled at class level):**
 
@@ -718,8 +755,9 @@ The short form of Pattern 1 (`5 X 0,20` with total on a third line) is also hand
 - `_RE_NxWG_IN_NAME` — `NxWG` embedded qty+weight token (`4X160G`, `3*90G`); uses `\b` word boundaries (Continente weight tokens are always cleanly delimited)
 - `_RE_DATE` — `DD/MM/YYYY`
 - `_RE_SKIP_LINE` — currently a no-op (`^$`); POUPANCA and DESCONTO DIRETO were removed from this skip list and are now handled by `_peek_discount_line()`
-- `_RE_DESCONTO_DIRETO` — matches `DESCONTO DIRETO` with optional inline amount
-- `_RE_POUPANCA` — matches `POUPAN[CÇ]A` with optional inline amount (handles both spellings)
+- `_RE_DESCONTO_DIRETO` — matches `DESCONTO DIRETO` with optional inline amount (physical receipts)
+- `_RE_POUPANCA` — matches `POUPAN[CÇ]A` with optional inline amount; handles both cedilla spellings (physical receipts)
+- `_RE_DESCONTO_POUPANCA_INVOICE` — matches `Desconto/Poupan[çc]a <amount>` from Continente online invoice PDFs; amount is always on the same line (no two-line variant observed); both cedilla spellings accepted; case-insensitive
 
 **`parse_total()` — grand total extraction:**
 
@@ -859,7 +897,7 @@ Returns `True` if review should be bypassed. When `True`, `review_receipt()` log
 
 ### `batch/processor.py` — COMPLETE
 
-**`SUPPORTED_EXTENSIONS`** = `{".jpg", ".jpeg", ".png"}`
+**`SUPPORTED_EXTENSIONS`** = `{".jpg", ".jpeg", ".png", ".pdf"}`
 
 **`STORE_IDENTIFIERS: dict[str, type[BaseParser]]`** — maps OCR header strings to parser classes. Currently: `"CONTINENTE"` → `ContinenteParser`, `"PINGO DOCE"` → `PingoDoceParser`. Adding a new store: one entry here + one new parser class; nothing else changes (open/closed principle).
 
@@ -871,12 +909,12 @@ Returns `True` if review should be bypassed. When `True`, `review_receipt()` log
 - `total_match_status → True | False | None` — `True` when `|effective_total − receipt_total| ≤ 0.02€`, `False` when the gap is larger, `None` when `receipt_total` is `None`. Uses `effective_total` (not `computed_total`) because `TOTAL A PAGAR` is the post-discount amount. The ±0.02€ tolerance absorbs harmless rounding from NxWG/NU per-unit splits without masking real mis-parses (≥10₢ gap).
 - `warned_items → list[tuple[int, ParsedItem]]` — items that carry at least one warning, as (1-based row index, item) pairs. The row index matches the review table display so users can reference `"Row 3"`.
 
-**`detect_store(ocr_text) → type[BaseParser] | None`** — scans first 20 lines (uppercased) for any key in `STORE_IDENTIFIERS`. Uses substring match (`in`) not exact equality — store name may appear with extra text on the same line. Returns parser class or `None`.
+**`detect_store(ocr_text: str) → type[BaseParser] | None`** — scans first 20 lines (uppercased) for any key in `STORE_IDENTIFIERS`. Uses substring match (`in`) not exact equality — store name may appear with extra text on the same line. Returns parser class or `None`. Single parameter — no `identifiers` override — because `ContinenteParser` now handles all Continente input (both images and PDFs); no separate PDF-routing dict is needed.
 
 **`collect_image_paths(inputs) → list[Path]`** — resolves mixed file/folder inputs, filters by `SUPPORTED_EXTENSIONS`, deduplicates via `p.resolve()`. Non-recursive folder scan — receipts are a flat collection.
 
 **`parse_receipt(image_path) → tuple[ParsedReceipt | None, ProcessingResult | None]`** — first half of the two-step pipeline. Never raises; all failures returned as `ProcessingResult(success=False)`. Steps:
-1. OCR via `extract_text_from_image()` → `OcrResult`
+1. **Extraction** — branches on file extension: `.pdf` → `extract_text_from_pdf()` (pdfplumber); everything else → `extract_text_from_image()` (Vision API + deskew + layout reconstruction). Both paths return `OcrResult`.
 2. Store detection → parser class
 3. Date parsing → `receipt_date`
 4. Item parsing → `list[ParsedItem]`
@@ -1044,6 +1082,32 @@ Uses `SimpleNamespace` mock objects to simulate Vision API word bounding boxes w
 
 ---
 
+### `tests/test_continente_invoice_online_parser.py` — COMPLETE
+
+34 tests for `ContinenteParser` exercised with the online invoice fixture. All passing. Run with: `pytest tests/test_continente_invoice_online_parser.py -v`
+
+Imports `ContinenteParser` aliased as `ContinenteInvoiceOnlineParser` — a deliberate alias so the test names remain meaningful (they describe invoice-specific behaviour) without requiring a dedicated subclass in the production code.
+
+**Test strategy:** parser tested exclusively through its public interface. Expected values derived by manually tracing the parser logic against the fixture — NOT by recording live output. Fixture represents pdfplumber-extracted text from a real Continente "Fatura Recibo" PDF (order 10/05/2026, 17 receipt lines → 43 purchase rows).
+
+**`TestContinenteInvoiceOnlineParserDate`** (2 tests): `parse_date()` returns `date(2026, 5, 10)` from the `Nro:FR ...` header line; raises `ValueError` when no date is present.
+
+**`TestContinenteInvoiceOnlineParserTotal`** (2 tests): `parse_total()` returns `54.93` from `TOTAL A PAGAR 54,93`; returns `None` when total line is absent.
+
+**`TestContinenteInvoiceOnlineParserItems`** (26 tests): Full item coverage:
+- Total count = 43 purchase rows
+- Effective total = `€54.93` (gross − discounts, rounded to 2 d.p.)
+- SERVICO DE ENTREGA: `total_price=6.99`, `discount=6.99` (free-delivery promotion via gross_up: `0.00 + 6.99`)
+- NxWG: `IOG LIQ SKYR MOR 4X160G CNT EQ` → 4 rows, multiplier stripped, `160G` preserved in `raw_name`, `weight=0.16`
+- Weighted item: `MANGA 0.535kg × 2.60€/kg` → 1 row, discount applied with gross_up
+- Integer-qty: `BEB VEG SOJA CNT EQ 1L 12 X 0,79 9,48` → 12 rows
+- Items without discount: `total_price` equals printed price, `discount=0.0`
+- Items with discount: `effective_price = total_price − discount` = receipt-printed price
+
+**`TestContinenteInvoiceOnlineParserDiscount`** (4 tests): `_RE_DESCONTO_POUPANCA_INVOICE` regex directly — matches standard line, matches cedilla variant, does not match `POUPANCA` (physical receipt format), does not match `DESCONTO DIRETO`.
+
+---
+
 ### `tests/fixtures/continente_example.txt` — COMPLETE
 
 Real OCR fixture for Continente parser tests. Date: 26/03/2026. Source: `Nro:FS AAI303/101892`.
@@ -1061,6 +1125,24 @@ Fixture representing the **post-reconstruction** form of a two-column Continente
 Key line: `(A) CLEMENTINA  1,015 X 2,49  2,53` — demonstrates that the weighted qty+price block is on the same line, which is what the parser expects.
 
 Used exclusively by `TestContinenteColumnLayout` in `test_parsers.py`.
+
+---
+
+### `tests/fixtures/continente_invoice_online_example.txt` — COMPLETE
+
+Fixture representing the text that `pdfplumber.extract_text()` produces from a real Continente "Fatura Recibo" PDF invoice (online order delivered 10/05/2026). Used exclusively by `test_continente_invoice_online_parser.py`.
+
+17 item lines → 43 individual purchase rows. Receipt total: `€54.93`.
+
+Covers all Continente item patterns in invoice context:
+- Pattern 1 integer qty: `(A) ATUM POSTA NATURAL CNTEQ 85G` / `2 X 0,89  1,78` with `Desconto/Poupanca 0,20` (consumed as look-ahead, gross_up applied)
+- Pattern 1 with qty 12: `(A) BEB VEG SOJA CNT EQ 1L` / `12 X 0,79  9,48` (no discount)
+- Pattern 2 decimal weight: `(A) MANGA` / `0,535 X 2,60  1,39` with `Desconto/Poupanca 0,21`
+- Pattern 3 NxWG: `(A) IOG LIQ SKYR MOR 4X160G CNT EQ  2,09` (4 rows, no discount)
+- Single-line with inline price (no qty line): `(C) PTN CHAMPO LISO E SEDOSO 500ML  5,59` with `Desconto/Poupanca 2,40`
+- SERVICO DE ENTREGA delivery item: `(C) SERVICO DE ENTREGA  0,00` with `Desconto/Poupanca 6,99` (free delivery; gross_up stores `total_price=6.99, discount=6.99`)
+- Category headers ending with `:` (e.g. `Higiene:`, `Laticinios/Beb. Veg.:`) — skipped correctly
+- Date line: `Nro:FR AAB897/110208 10/05/2026 18:49`
 
 ---
 

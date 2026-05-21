@@ -165,6 +165,21 @@ class ContinenteParser(BaseParser):
         re.IGNORECASE,
     )
 
+    # Matches a "Desconto/Poupanca" discount line from Continente online invoices.
+    #
+    # Online invoices produce:  "Desconto/Poupanca 0,20"
+    # Unlike the physical receipt patterns above, the amount is ALWAYS on the
+    # same line — no two-line format has been observed.  The amount group is
+    # therefore required rather than optional.
+    #
+    # [çc] handles both the actual Unicode cedilla (U+00E7) and plain ASCII "c"
+    # in case the PDF generator or pdfplumber normalises the character during
+    # extraction.
+    _RE_DESCONTO_POUPANCA_INVOICE = re.compile(
+        r"^Desconto/Poupan[çc]a\s+(?P<amount>[\d,\.]+)",
+        re.IGNORECASE,
+    )
+
     # ------------------------------------------------------------------
     # Public interface (required by BaseParser ABC)
     # ------------------------------------------------------------------
@@ -374,7 +389,22 @@ class ContinenteParser(BaseParser):
 
         line = section_lines[idx].strip()
 
-        # Try DESCONTO DIRETO first, then POUPANCA.
+        # Online invoice format: "Desconto/Poupanca 0,20" (amount always on same line).
+        # Checked first because invoice text never contains the bare "POUPANCA" /
+        # "DESCONTO DIRETO" labels, so falling through to the physical-receipt check
+        # would always be a no-op for invoice input.
+        m = self._RE_DESCONTO_POUPANCA_INVOICE.match(line)
+        if m:
+            amount = self.normalise_price(m.group("amount"))
+            if amount is not None:
+                return amount, 1
+            self.log_parse_warning(
+                line, "Desconto/Poupanca line found but amount could not be parsed"
+            )
+            return None, 1
+
+        # Physical receipt formats: "DESCONTO DIRETO 0,45" / "POUPANCA 2,50"
+        # (may be two lines: label on one line, amount on the next)
         m = self._RE_DESCONTO_DIRETO.match(line) or self._RE_POUPANCA.match(line)
         if not m:
             return None, 0

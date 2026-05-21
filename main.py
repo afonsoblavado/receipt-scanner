@@ -170,8 +170,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         nargs="*",
         metavar="FILE_OR_FOLDER",
         help=(
-            "One or more receipt image files (JPG/PNG) or a folder "
-            "containing receipt images. Can be combined with --batch."
+            "One or more receipt files (JPG/PNG) or PDF invoices, or a folder "
+            "containing receipts. Can be combined with --batch."
         ),
     )
 
