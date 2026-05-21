@@ -130,11 +130,24 @@ class ContinenteParser(BaseParser):
     _RE_DATE = re.compile(r"\b(\d{2}/\d{2}/\d{4})\b")
 
     # Lines to skip unconditionally inside the items section:
-    # - category section headers (end with ":")
-    # - discount/savings lines (POUPANCA, DESCONTO DIRETO)
-    # These are stored as a compiled pattern for easy extension.
+    # - POUPANCA (promotional savings label — not a parsed discount per business decision)
+    # Note: DESCONTO DIRETO is no longer skipped here; it is consumed as a
+    # discount look-ahead immediately after the item that precedes it.
+    # See _peek_desconto_direto() and parse_items() for the handling logic.
     _RE_SKIP_LINE = re.compile(
-        r"^(POUPANCA|DESCONTO\s+DIRETO)",
+        r"^POUPANCA",
+        re.IGNORECASE,
+    )
+
+    # Matches a DESCONTO DIRETO line, optionally capturing the discount amount
+    # on the same line.
+    # Layouts observed on Continente receipts:
+    #   Same-line:  "DESCONTO DIRETO 0,45"
+    #   Two-line:   "DESCONTO DIRETO"
+    #               "0,45"
+    # The amount group is optional so the pattern matches both layouts in one pass.
+    _RE_DESCONTO_DIRETO = re.compile(
+        r"^DESCONTO\s+DIRETO(?:\s+(?P<amount>[\d,\.]+))?",
         re.IGNORECASE,
     )
 
@@ -273,35 +286,98 @@ class ContinenteParser(BaseParser):
             if qty_match_full:
                 # Full 3-field qty/price line: "1,015 X 2,49 2,53"
                 parsed = self._parse_with_qty_line(name_raw, qty_match_full, total_override=None)
-                if parsed:
-                    items.extend(parsed)
-                i += 2  # consume name + qty/price line
+                advance = 2  # name line + qty/price line
             elif qty_match_short and self._RE_PRICE_ONLY.match(after_next):
                 # Short 2-field qty line: "5 X 0,20" with total on the line after.
                 parsed = self._parse_with_qty_line(name_raw, qty_match_short, total_override=after_next)
-                if parsed:
-                    items.extend(parsed)
-                i += 3  # consume name + qty/price line + total line
+                advance = 3  # name line + qty/price line + total line
             elif self._RE_PRICE_ONLY.match(next_line):
-                # Single-unit item: the price is on the very next line as a
-                # standalone number.  Combine name + price and delegate.
+                # Single-unit item: price is on the very next line as a standalone number.
                 combined = name_raw + " " + next_line
                 parsed = self._parse_single_line_item(combined)
-                if parsed:
-                    items.extend(parsed)
-                i += 2  # consume both the name line and the price line
+                advance = 2  # name line + price line
             else:
                 # Pattern 3 (NxWG in name with inline price) or truly unparseable.
                 parsed = self._parse_single_line_item(name_raw)
-                if parsed:
-                    items.extend(parsed)
-                i += 1
+                advance = 1  # name line only
+
+            if parsed:
+                # Check whether the first unconsumed line after this item is a
+                # DESCONTO DIRETO discount line. If so, distribute the discount
+                # evenly across all emitted rows and consume the discount line(s).
+                discount, d_adv = self._peek_desconto_direto(section_lines, i + advance)
+                if discount is not None:
+                    parsed = self._distribute_discount(parsed, discount)
+                    advance += d_adv
+                items.extend(parsed)
+
+            i += advance
 
         return items
 
     # ------------------------------------------------------------------
     # Private helpers — Continente-specific
     # ------------------------------------------------------------------
+
+    def _peek_desconto_direto(
+        self, section_lines: list[str], idx: int
+    ) -> tuple[Optional[float], int]:
+        """
+        Check whether section_lines[idx] is a DESCONTO DIRETO discount line
+        and extract the discount amount.
+
+        Continente discount lines appear in two OCR layouts:
+            Same-line : "DESCONTO DIRETO 0,45"
+            Two-line  : "DESCONTO DIRETO"
+                        "0,45"
+
+        Strategy: match the header first. If an amount group is captured
+        on the same line, use it. Otherwise fall back to the very next line.
+        If neither yields a parseable amount, the line is consumed (advance=1)
+        to prevent an infinite loop and a warning is logged.
+
+        Args:
+            section_lines: The full list of lines in the items section.
+            idx:           Index of the first unconsumed line after the item.
+
+        Returns:
+            (amount, lines_consumed) where:
+                amount         is the discount in euros (positive float), or None
+                               if this is not a discount line or no amount could
+                               be parsed.
+                lines_consumed is 0 (not a discount line), 1 (same-line amount
+                               or header consumed without amount), or 2 (two-line
+                               amount).
+        """
+        if idx >= len(section_lines):
+            return None, 0
+
+        line = section_lines[idx].strip()
+        m = self._RE_DESCONTO_DIRETO.match(line)
+        if not m:
+            return None, 0
+
+        # Try same-line amount first (e.g. "DESCONTO DIRETO 0,45").
+        amount_str = m.group("amount")
+        if amount_str:
+            amount = self.normalise_price(amount_str)
+            if amount is not None:
+                return amount, 1
+
+        # Fall back to the next line (e.g. "DESCONTO DIRETO" / "0,45").
+        if idx + 1 < len(section_lines):
+            next_line = section_lines[idx + 1].strip()
+            if self._RE_PRICE_ONLY.match(next_line):
+                amount = self.normalise_price(next_line)
+                if amount is not None:
+                    return amount, 2
+
+        # DESCONTO DIRETO line found but no parseable amount — log and consume
+        # the header line to prevent the main loop from stalling on it.
+        self.log_parse_warning(
+            line, "DESCONTO DIRETO line found but no amount could be parsed"
+        )
+        return None, 1
 
     def _find_items_section(self) -> tuple[Optional[int], Optional[int]]:
         """

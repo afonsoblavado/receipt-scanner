@@ -286,7 +286,15 @@ class Purchase(Base):
     # Pricing
     price_unit: Mapped[float | None] = mapped_column(Float, nullable=True)   # euros/kg
     weight: Mapped[float | None] = mapped_column(Float, nullable=True)        # kg
-    total_price: Mapped[float] = mapped_column(Float, nullable=False)         # euros
+    total_price: Mapped[float] = mapped_column(Float, nullable=False)         # euros (pre-discount, as printed on receipt)
+    # Effective per-unit discount in euros. Always non-negative; 0.0 = no discount.
+    # When a receipt discount line is detected (e.g. DESCONTO DIRETO, Poupança Imediata),
+    # the total discount is distributed evenly across all purchase rows generated for
+    # that item (NxWG/NU bundles produce N rows, each carrying 1/N of the discount).
+    #
+    # NOTE: existing databases require a manual migration before this column is available:
+    #   ALTER TABLE purchases ADD COLUMN discount REAL NOT NULL DEFAULT 0.0;
+    discount: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)   # euros
 
     # Nutrition — per 100g, populated later from products table
     energy_kcal: Mapped[float | None] = mapped_column(Float, nullable=True)

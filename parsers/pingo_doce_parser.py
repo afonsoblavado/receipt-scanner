@@ -154,6 +154,29 @@ class PingoDoceParser(BaseParser):
     # Combined with an integer qty line ("6U 3 X 2,09") → total = 3×6 = 18 rows.
     _RE_NU_IN_NAME = re.compile(r"\b(\d+)U\b", re.IGNORECASE)
 
+    # Matches a Poupança Imediata discount header line.
+    # OCR spelling variants accepted (both observed in practice):
+    #   "Poupança Imediata"  — correct, with cedilla
+    #   "Poupanca Imediata"  — cedilla dropped by OCR
+    # re.IGNORECASE handles all case variants; re.UNICODE ensures the cedilla
+    # character class [çc] works correctly across code points.
+    _RE_POUPANCA_IMEDIATA = re.compile(
+        r"^Poupan[çc]a\s+Imediata",
+        re.IGNORECASE | re.UNICODE,
+    )
+
+    # Matches a parenthesized discount amount — the second half of the
+    # two-line Poupança layout, or the inline amount of the same-line layout.
+    # Handles both compact "(1,50)" and spaced "( 1,50 )" variants because
+    # the OCR sometimes introduces spaces inside the parentheses.
+    # Both comma "," and period "." decimal separators are accepted.
+    # No ^ anchor: .search() is used against the full Poupança header line
+    # ("Poupança Imediata ( 1,50 )") so the amount can appear mid-line.
+    # $ anchor is kept to reject trailing content after the closing ")".
+    _RE_POUPANCA_AMOUNT = re.compile(
+        r"\(\s*(?P<amount>[\d,\.]+)\s*\)$"
+    )
+
     # Date pattern — two formats observed across receipts and OCR outputs:
     #   DD/MM/YYYY  e.g. "28/03/2026"  (printed on most receipt layouts)
     #   YYYY-MM-DD  e.g. "2026-03-22"  (ISO format; produced by Vision's
@@ -320,9 +343,14 @@ class PingoDoceParser(BaseParser):
                 # Everything before the matched qty block is the product name.
                 name_part = name_raw[: inline_match.start()].strip()
                 parsed = self._parse_with_qty_match(name_part, inline_match, total_override=None)
+                advance = 1
                 if parsed:
+                    discount, d_adv = self._peek_poupanca_imediata(section_lines, i + advance)
+                    if discount is not None:
+                        parsed = self._distribute_discount(parsed, discount)
+                        advance += d_adv
                     items.extend(parsed)
-                i += 1
+                i += advance
                 continue
 
             # -------------------------------------------------------
@@ -338,9 +366,14 @@ class PingoDoceParser(BaseParser):
             if total_price is not None:
                 name_part = " ".join(tokens[:-1])
                 parsed = self._parse_name_with_price(name_part, total_price)
+                advance = 1
                 if parsed:
+                    discount, d_adv = self._peek_poupanca_imediata(section_lines, i + advance)
+                    if discount is not None:
+                        parsed = self._distribute_discount(parsed, discount)
+                        advance += d_adv
                     items.extend(parsed)
-                i += 1
+                i += advance
                 continue
 
             # -------------------------------------------------------
@@ -355,35 +388,103 @@ class PingoDoceParser(BaseParser):
             if full_match:
                 # e.g. "SACO DE PAPEL O MEU" / "2 X 0,15 0,30"
                 parsed = self._parse_with_qty_match(name_raw, full_match, total_override=None)
-                if parsed:
-                    items.extend(parsed)
-                i += 2
-
+                advance = 2
             elif short_match and self._RE_PRICE_ONLY.match(after_next):
                 # e.g. "MANGA MATURADA" / "1,005 X 2,99" / "3,00"
                 parsed = self._parse_with_qty_match(name_raw, short_match, total_override=after_next)
-                if parsed:
-                    items.extend(parsed)
-                i += 3
-
+                advance = 3
             elif self._RE_PRICE_ONLY.match(next_line):
                 # e.g. "CAPS BUONDI DESC.10U" / "4,69"
                 price = self.normalise_price(next_line)
-                if price is not None:
-                    parsed = self._parse_name_with_price(name_raw, price)
-                    if parsed:
-                        items.extend(parsed)
-                i += 2
-
+                parsed = self._parse_name_with_price(name_raw, price) if price is not None else None
+                advance = 2
             else:
                 self.log_parse_warning(name_raw, "no price or qty pattern found")
-                i += 1
+                parsed = None
+                advance = 1
+
+            if parsed:
+                # Check whether the first unconsumed line after this item is a
+                # Poupança Imediata discount line. If so, distribute the discount
+                # evenly across all emitted rows and consume the discount line(s).
+                discount, d_adv = self._peek_poupanca_imediata(section_lines, i + advance)
+                if discount is not None:
+                    parsed = self._distribute_discount(parsed, discount)
+                    advance += d_adv
+                items.extend(parsed)
+
+            i += advance
 
         return items
 
     # ------------------------------------------------------------------
     # Private helpers — Pingo Doce-specific
     # ------------------------------------------------------------------
+
+    def _peek_poupanca_imediata(
+        self, section_lines: list[str], idx: int
+    ) -> tuple[Optional[float], int]:
+        """
+        Check whether section_lines[idx] is a Poupança Imediata discount line
+        and extract the discount amount.
+
+        Pingo Doce discount lines appear in two OCR layouts:
+            Same-line : "Poupança Imediata ( 1,50 )"  or  "Poupança Imediata (1,50)"
+            Two-line  : "Poupança Imediata"
+                        "( 1,50 )"
+
+        OCR spelling variants accepted:
+            "Poupança Imediata"  (correct, cedilla present)
+            "Poupanca Imediata"  (cedilla dropped by OCR)
+
+        Strategy: match the header via _RE_POUPANCA_IMEDIATA first. Then search
+        the same line for a parenthesized amount via _RE_POUPANCA_AMOUNT. If none
+        is found inline, check the next line.
+
+        Args:
+            section_lines: The full list of lines in the items section.
+            idx:           Index of the first unconsumed line after the item.
+
+        Returns:
+            (amount, lines_consumed) where:
+                amount         is the discount in euros (positive float), or None
+                               if this is not a discount line or no amount could
+                               be parsed.
+                lines_consumed is 0 (not a discount line), 1 (same-line amount
+                               or header consumed without amount), or 2 (two-line
+                               amount).
+        """
+        if idx >= len(section_lines):
+            return None, 0
+
+        line = section_lines[idx].strip()
+        if not self._RE_POUPANCA_IMEDIATA.match(line):
+            return None, 0
+
+        # Try to find the parenthesized amount on the same line.
+        # _RE_POUPANCA_AMOUNT matches the entire line, so use .search() here
+        # to find the "(amount)" token within the Poupança header line.
+        amount_match = self._RE_POUPANCA_AMOUNT.search(line)
+        if amount_match:
+            amount = self.normalise_price(amount_match.group("amount"))
+            if amount is not None:
+                return amount, 1
+
+        # Fall back to the next line for the parenthesized amount.
+        if idx + 1 < len(section_lines):
+            next_line = section_lines[idx + 1].strip()
+            amount_match = self._RE_POUPANCA_AMOUNT.match(next_line)
+            if amount_match:
+                amount = self.normalise_price(amount_match.group("amount"))
+                if amount is not None:
+                    return amount, 2
+
+        # Poupança Imediata header found but no parseable amount — log and
+        # consume the header line to prevent the main loop from stalling on it.
+        self.log_parse_warning(
+            line, "Poupança Imediata line found but no amount could be parsed"
+        )
+        return None, 1
 
     def _find_items_section(self) -> tuple[Optional[int], Optional[int]]:
         """

@@ -288,6 +288,7 @@ def save_receipt_with_items(
                 total_price=item.total_price,
                 weight=item.weight,
                 price_unit=item.price_unit,
+                discount=item.discount,
             )
             purchase_rows.append(Purchase(**purchase.model_dump()))
 

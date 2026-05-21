@@ -136,6 +136,21 @@ class ParsedItem(BaseModel):
     #   ParsedItem instances get their own independent list. This is different
     #   from a plain Python dataclass where a mutable default is shared.
 
+    discount: float = 0.0
+    # Effective discount applied to this individual purchase row, in euros.
+    #
+    # WHY FLOAT = 0.0 AND NOT Optional[float]:
+    #   Zero is the natural "no discount" state. Optional would require None
+    #   checks in every downstream consumer (repository, review table, export).
+    #   A default of 0.0 means "no discount" without changing any existing call
+    #   site — all parsers that do not detect a discount leave this field at its
+    #   default.
+    #
+    # VALUE SEMANTICS:
+    #   Always non-negative. For bundle items (NxWG, NU, integer-qty), the
+    #   receipt-level discount is distributed evenly across all emitted rows
+    #   (see BaseParser._distribute_discount). Rounded to 4 decimal places.
+
 
 # ──────────────────────────────────────────────────────────────────────────────
 # RECEIPT
@@ -326,7 +341,8 @@ class PurchaseCreate(BaseModel):
     # Pricing
     price_unit: float | None = None     # euros/kg — nullable, only for weighted items
     weight: float | None = None         # kg       — nullable, only for weighted items
-    total_price: float                  # euros    — always required
+    total_price: float                  # euros    — always required (pre-discount, as printed)
+    discount: float = 0.0               # euros    — effective per-unit discount (distributed from receipt line)
 
     # Nutrition — all nullable, per 100g, populated later from products table
     energy_kcal: float | None = None
@@ -360,6 +376,29 @@ class PurchaseCreate(BaseModel):
         if v <= 0:
             raise ValueError(f"total_price must be positive, got {v}")
         return v
+
+    @field_validator("discount")
+    @classmethod
+    def validate_and_round_discount(cls, v: float) -> float:
+        """
+        Enforce non-negativity and round to 4 decimal places (half-up).
+
+        WHY 4 DECIMAL PLACES:
+            Per-unit discounts are derived by dividing a receipt-level discount
+            by the number of rows (e.g. 0.45 / 4 = 0.1125). Four decimal places
+            preserve meaningful precision for per-unit splits without the noise
+            of full IEEE 754 float representation. Matches the 4 d.p. convention
+            used for total_price on bundled items (round_half_up(..., decimals=4)).
+
+        WHY NON-NEGATIVE AND NOT STRICTLY POSITIVE:
+            0.0 is the valid default state ("no discount applied"). A strictly
+            positive constraint would require callers to omit the field for
+            non-discounted items, breaking the simple default-to-zero contract.
+        """
+        if v < 0:
+            raise ValueError(f"discount must be non-negative, got {v}")
+        from decimal import Decimal, ROUND_HALF_UP
+        return float(Decimal(str(v)).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP))
 
     @field_validator("price_unit")
     @classmethod

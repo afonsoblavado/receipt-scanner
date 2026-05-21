@@ -132,13 +132,14 @@ def display_receipt_table(parsed: "ParsedReceipt") -> None:
         header_style="bold",
         expand=False,
     )
-    table.add_column("#",          justify="right",  style="dim", width=4)
-    table.add_column("Raw Name",   justify="left",   min_width=30, max_width=52)
-    table.add_column("Weight kg",  justify="right",  width=11)
-    table.add_column("Total €",    justify="right",  width=9)
-    table.add_column("€/kg",       justify="right",  width=8)
+    table.add_column("#",           justify="right",  style="dim", width=4)
+    table.add_column("Raw Name",    justify="left",   min_width=30, max_width=52)
+    table.add_column("Weight kg",   justify="right",  width=11)
+    table.add_column("Total €",     justify="right",  width=9)
+    table.add_column("Discount €",  justify="right",  width=11)
+    table.add_column("€/kg",        justify="right",  width=8)
     # The warning column is narrow — just a symbol. Full text is in the panel below.
-    table.add_column("⚠",          justify="center", width=3)
+    table.add_column("⚠",           justify="center", width=3)
 
     for idx, item in enumerate(parsed.items, start=1):
         has_warning = bool(item.warnings)
@@ -149,16 +150,20 @@ def display_receipt_table(parsed: "ParsedReceipt") -> None:
         #   Cell-level highlighting (e.g. only the price cell) is easy to miss.
         row_style = "yellow" if has_warning else ""
 
-        weight_str = f"{item.weight:.3f}" if item.weight is not None else "—"
-        price_str  = f"{item.total_price:.2f}"
-        pu_str     = f"{item.price_unit:.2f}" if item.price_unit is not None else "—"
-        warn_str   = "[yellow]⚠[/yellow]" if has_warning else ""
+        weight_str   = f"{item.weight:.3f}" if item.weight is not None else "—"
+        price_str    = f"{item.total_price:.2f}"
+        # Show discount in green (positive = money saved) or — when zero.
+        # 4 d.p. matches the storage precision for per-unit distributed discounts.
+        discount_str = f"[green]{item.discount:.4f}[/green]" if item.discount > 0 else "—"
+        pu_str       = f"{item.price_unit:.2f}" if item.price_unit is not None else "—"
+        warn_str     = "[yellow]⚠[/yellow]" if has_warning else ""
 
         table.add_row(
             str(idx),
             item.raw_name,
             weight_str,
             price_str,
+            discount_str,
             pu_str,
             warn_str,
             style=row_style,
@@ -180,30 +185,42 @@ def display_receipt_table(parsed: "ParsedReceipt") -> None:
     )
 
     # Total check — three states: match, mismatch, unavailable.
-    computed = parsed.computed_total
-    match    = parsed.total_match_status  # True / False / None
+    # effective_total (post-discount) is compared against receipt_total because
+    # TOTAL A PAGAR is the net amount charged, not the full-price basket total.
+    effective = parsed.effective_total
+    total_savings = round(sum(item.discount for item in parsed.items), 2)
+    match = parsed.total_match_status  # True / False / None
+
+    # Build a savings annotation when at least one discount was applied.
+    savings_str = (
+        f"  [dim](saved [green]€{total_savings:.2f}[/green])[/dim]"
+        if total_savings > 0 else ""
+    )
 
     if match is True:
-        delta = parsed.receipt_total - computed
+        delta = parsed.receipt_total - effective
         delta_str = f"  [dim](Δ {delta:+.2f})[/dim]" if abs(delta) > 0.005 else ""
         total_part = (
             f"total [green]MATCH ✓[/green]"
-            f"  computed [bold]€{computed:.2f}[/bold]"
+            f"  effective [bold]€{effective:.2f}[/bold]"
+            f"{savings_str}"
             f"  receipt [bold]€{parsed.receipt_total:.2f}[/bold]"
             f"{delta_str}"
         )
     elif match is False:
-        delta = parsed.receipt_total - computed
+        delta = parsed.receipt_total - effective
         total_part = (
             f"total [bold red]MISMATCH ✗[/bold red]"
-            f"  computed [bold]€{computed:.2f}[/bold]"
+            f"  effective [bold]€{effective:.2f}[/bold]"
+            f"{savings_str}"
             f"  receipt [bold]€{parsed.receipt_total:.2f}[/bold]"
             f"  [red](Δ {delta:+.2f})[/red]"
         )
     else:
-        # Receipt total could not be extracted — show computed total only.
+        # Receipt total could not be extracted — show effective total only.
         total_part = (
-            f"total computed [bold]€{computed:.2f}[/bold]"
+            f"total effective [bold]€{effective:.2f}[/bold]"
+            f"{savings_str}"
             f"  [dim](receipt total not available)[/dim]"
         )
 

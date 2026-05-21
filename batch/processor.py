@@ -139,7 +139,12 @@ class ParsedReceipt:
     @property
     def computed_total(self) -> float:
         """
-        Sum of all parsed item total_prices, rounded to 2 decimal places.
+        Sum of all parsed item total_prices (PRE-DISCOUNT), rounded to 2 decimal places.
+
+        This is the "full price" basket total — what the items would have cost
+        without any promotions. Useful for full-price analysis but NOT suitable
+        for comparing against the receipt's printed TOTAL A PAGAR (which is
+        post-discount). Use effective_total for that comparison.
 
         WHY ROUNDED:
             Floating-point addition of many item prices can accumulate tiny
@@ -150,9 +155,31 @@ class ParsedReceipt:
         return round(sum(item.total_price for item in self.items), 2)
 
     @property
+    def effective_total(self) -> float:
+        """
+        Sum of (total_price − discount) per item, rounded to 2 decimal places.
+
+        This is the net amount the customer actually paid — the pre-discount
+        total minus all distributed discounts. This is the correct value to
+        compare against the receipt's printed TOTAL A PAGAR because that line
+        reflects applied promotions (Desconto Direto, Poupaça Imediata, etc.).
+
+        WHY SEPARATE FROM computed_total:
+            computed_total is preserved for full-price basket queries ("how much
+            did this basket cost at shelf price?"). effective_total is for
+            receipt-level correctness checks and display in the review table.
+        """
+        return round(sum(item.total_price - item.discount for item in self.items), 2)
+
+    @property
     def total_match_status(self) -> Optional[bool]:
         """
-        Whether the computed total matches the receipt's printed total.
+        Whether the effective (post-discount) total matches the receipt's printed total.
+
+        Uses effective_total (sum of total_price - discount per item) rather than
+        computed_total because receipt_total is the TOTAL A PAGAR \u2014 the net amount
+        charged after promotions. Using the pre-discount computed_total would produce
+        false MISMATCH results on every discounted receipt.
 
         Returns:
             True  — totals agree within \u00b10.02 €.
@@ -171,7 +198,7 @@ class ParsedReceipt:
         """
         if self.receipt_total is None:
             return None
-        return abs(self.computed_total - self.receipt_total) <= 0.02
+        return abs(self.effective_total - self.receipt_total) <= 0.02
 
     @property
     def warned_items(self) -> list[tuple[int, ParsedItem]]:
