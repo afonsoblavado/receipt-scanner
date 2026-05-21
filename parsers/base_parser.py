@@ -578,10 +578,11 @@ class BaseParser(ABC):
             with how total_price itself is distributed across bundle rows.
 
         ROUNDING:
-            Per-row discount is rounded to 4 decimal places (half-up). When the
-            division is not exact (e.g. 0.01 / 3 ≈ 0.0033), the sum of per-row
-            discounts may differ from total_discount by at most n × 0.00005 euros.
-            This sub-cent precision loss is accepted as a known limitation.
+            Per-row discount is rounded to 2 decimal places (half-up). When the
+            division is not exact, the sum of per-row discounts may differ from
+            total_discount by a few cents across the emitted rows. This cent-level
+            redistribution loss is accepted as a known limitation of storing
+            discounts at euro-cent precision.
             See CONTEXT.md for the full raw_name precision policy rationale.
 
         WHY model_copy:
@@ -599,7 +600,75 @@ class BaseParser(ABC):
             New list of ParsedItem objects with `discount` set to the per-row share.
             Returns the original list unchanged if empty or total_discount is zero.
         """
+    def _distribute_discount(
+        self, items: list[ParsedItem], total_discount: float, gross_up: bool = False
+    ) -> list[ParsedItem]:
+        """
+        Distribute a receipt-level discount evenly across all generated ParsedItem rows.
+
+        WHY DISTRIBUTE EVENLY:
+            When a bundle item (e.g. 4X160G) is followed by a discount line, the
+            receipt shows a single discount value for the entire bundle. Since the
+            pipeline emits N separate ParsedItem rows (one per unit), the discount
+            must be split so each row carries its proportional share — consistent
+            with how total_price itself is distributed across bundle rows.
+
+        ROUNDING:
+            Per-row discount is rounded to 2 decimal places (half-up). When the
+            division is not exact, the sum of per-row discounts may differ from
+            total_discount by a few cents across the emitted rows. This cent-level
+            redistribution loss is accepted as a known limitation.
+            See CONTEXT.md for the full raw_name precision policy rationale.
+
+        gross_up semantics:
+            False (default — Pingo Doce):
+                The receipt prints the GROSS (full) price.  total_price stays
+                unchanged; only the discount field is set.  effective_total =
+                sum(total_price - discount) = what was charged.
+
+            True (Continente):
+                The receipt prints the ALREADY-DISCOUNTED (net) price.  To keep
+                total_price as the shelf/gross price we add the per-row discount
+                back: total_price += per_row.  price_unit is recomputed from the
+                new gross total_price when weight is available.  effective_total =
+                sum(total_price - discount) = sum(net_price) = what was charged.
+
+        WHY model_copy:
+            Pydantic v2's model_copy(update={...}) creates a shallow copy of the
+            model with only the specified fields overridden — all other fields
+            (raw_name, weight, warnings, etc.) are preserved.
+            This avoids rebuilding each ParsedItem from scratch and is the
+            idiomatic Pydantic v2 pattern for "copy with one field changed".
+
+        Args:
+            items:          List of ParsedItem rows produced for a single receipt line.
+            total_discount: The discount value as printed on the receipt (positive euros).
+            gross_up:       When True, add per_row back to total_price (Continente
+                            semantics).  When False (default), leave total_price
+                            unchanged (Pingo Doce semantics).
+
+        Returns:
+            New list of ParsedItem objects with `discount` set to the per-row share
+            (and `total_price`/`price_unit` updated when gross_up=True).
+            Returns the original list unchanged if empty or total_discount is zero.
+        """
         if not items or total_discount <= 0.0:
             return items
-        per_row = self.round_half_up(total_discount / len(items), decimals=4)
-        return [item.model_copy(update={"discount": per_row}) for item in items]
+        per_row = self.round_half_up(total_discount / len(items), decimals=2)
+        if not gross_up:
+            return [item.model_copy(update={"discount": per_row}) for item in items]
+        # gross_up=True: receipt shows net price; restore gross price and recompute €/kg.
+        result = []
+        for item in items:
+            gross_price = self.round_half_up(item.total_price + per_row, decimals=4)
+            price_unit = (
+                self.compute_price_unit(gross_price, item.weight)
+                if item.weight is not None
+                else item.price_unit
+            )
+            result.append(item.model_copy(update={
+                "total_price": gross_price,
+                "price_unit":  price_unit,
+                "discount":    per_row,
+            }))
+        return result

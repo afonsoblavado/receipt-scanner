@@ -149,7 +149,7 @@ class ParsedItem(BaseModel):
     # VALUE SEMANTICS:
     #   Always non-negative. For bundle items (NxWG, NU, integer-qty), the
     #   receipt-level discount is distributed evenly across all emitted rows
-    #   (see BaseParser._distribute_discount). Rounded to 4 decimal places.
+    #   (see BaseParser._distribute_discount). Rounded to 2 decimal places.
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -381,14 +381,15 @@ class PurchaseCreate(BaseModel):
     @classmethod
     def validate_and_round_discount(cls, v: float) -> float:
         """
-        Enforce non-negativity and round to 4 decimal places (half-up).
+        Enforce non-negativity and round to 2 decimal places (half-up).
 
-        WHY 4 DECIMAL PLACES:
+        WHY 2 DECIMAL PLACES:
             Per-unit discounts are derived by dividing a receipt-level discount
-            by the number of rows (e.g. 0.45 / 4 = 0.1125). Four decimal places
-            preserve meaningful precision for per-unit splits without the noise
-            of full IEEE 754 float representation. Matches the 4 d.p. convention
-            used for total_price on bundled items (round_half_up(..., decimals=4)).
+            by the number of rows. We store discounts at cent precision because
+            the value is user-facing money, shown in the review table and saved
+            to the purchases table for downstream analytics. This keeps discount
+            storage aligned with euro-cent reporting instead of preserving sub-cent
+            shares that cannot be charged or displayed directly.
 
         WHY NON-NEGATIVE AND NOT STRICTLY POSITIVE:
             0.0 is the valid default state ("no discount applied"). A strictly
@@ -398,7 +399,7 @@ class PurchaseCreate(BaseModel):
         if v < 0:
             raise ValueError(f"discount must be non-negative, got {v}")
         from decimal import Decimal, ROUND_HALF_UP
-        return float(Decimal(str(v)).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP))
+        return float(Decimal(str(v)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
     @field_validator("price_unit")
     @classmethod

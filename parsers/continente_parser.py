@@ -129,13 +129,14 @@ class ContinenteParser(BaseParser):
     # Date pattern: DD/MM/YYYY anywhere on a line.
     _RE_DATE = re.compile(r"\b(\d{2}/\d{2}/\d{4})\b")
 
-    # Lines to skip unconditionally inside the items section:
-    # - POUPANCA (promotional savings label — not a parsed discount per business decision)
-    # Note: DESCONTO DIRETO is no longer skipped here; it is consumed as a
-    # discount look-ahead immediately after the item that precedes it.
-    # See _peek_desconto_direto() and parse_items() for the handling logic.
+    # Lines to skip unconditionally inside the items section.
+    # Note: DESCONTO DIRETO and POUPANCA are no longer skipped here; both are
+    # consumed as discount look-aheads immediately after the item that precedes
+    # them.  See _peek_discount_line() and parse_items() for handling logic.
+    # Currently no unconditional skip patterns remain — the regex is kept as a
+    # no-op placeholder so callers of _should_skip_line() need no change.
     _RE_SKIP_LINE = re.compile(
-        r"^POUPANCA",
+        r"^$",  # matches only a blank line; real blank filtering is done inline
         re.IGNORECASE,
     )
 
@@ -148,6 +149,19 @@ class ContinenteParser(BaseParser):
     # The amount group is optional so the pattern matches both layouts in one pass.
     _RE_DESCONTO_DIRETO = re.compile(
         r"^DESCONTO\s+DIRETO(?:\s+(?P<amount>[\d,\.]+))?",
+        re.IGNORECASE,
+    )
+
+    # Matches a POUPANCA line, optionally capturing the discount amount on the
+    # same line.  Same two-layout strategy as DESCONTO DIRETO:
+    #   Same-line:  "POUPANCA 2,50"
+    #   Two-line:   "POUPANCA"
+    #               "2,50"
+    # POUPANCA appears as a standalone promotional savings label on Continente
+    # receipts and, like DESCONTO DIRETO, reflects a price already deducted
+    # from the item total (gross_up=True semantics).
+    _RE_POUPANCA = re.compile(
+        r"^POUPAN[CÇ]A(?:\s+(?P<amount>[\d,\.]+))?",
         re.IGNORECASE,
     )
 
@@ -305,9 +319,9 @@ class ContinenteParser(BaseParser):
                 # Check whether the first unconsumed line after this item is a
                 # DESCONTO DIRETO discount line. If so, distribute the discount
                 # evenly across all emitted rows and consume the discount line(s).
-                discount, d_adv = self._peek_desconto_direto(section_lines, i + advance)
+                discount, d_adv = self._peek_discount_line(section_lines, i + advance)
                 if discount is not None:
-                    parsed = self._distribute_discount(parsed, discount)
+                    parsed = self._distribute_discount(parsed, discount, gross_up=True)
                     advance += d_adv
                 items.extend(parsed)
 
@@ -319,22 +333,28 @@ class ContinenteParser(BaseParser):
     # Private helpers — Continente-specific
     # ------------------------------------------------------------------
 
-    def _peek_desconto_direto(
+    def _peek_discount_line(
         self, section_lines: list[str], idx: int
     ) -> tuple[Optional[float], int]:
         """
-        Check whether section_lines[idx] is a DESCONTO DIRETO discount line
-        and extract the discount amount.
+        Check whether section_lines[idx] is a Continente discount line
+        (DESCONTO DIRETO or POUPANCA) and extract the discount amount.
 
-        Continente discount lines appear in two OCR layouts:
-            Same-line : "DESCONTO DIRETO 0,45"
-            Two-line  : "DESCONTO DIRETO"
-                        "0,45"
+        Both discount types use identical OCR layouts:
+            Same-line : "DESCONTO DIRETO 0,45"  /  "POUPANCA 2,50"
+            Two-line  : "DESCONTO DIRETO"        /  "POUPANCA"
+                        "0,45"                       "2,50"
 
-        Strategy: match the header first. If an amount group is captured
-        on the same line, use it. Otherwise fall back to the very next line.
-        If neither yields a parseable amount, the line is consumed (advance=1)
-        to prevent an infinite loop and a warning is logged.
+        Strategy: try DESCONTO DIRETO first, then POUPANCA.  For whichever
+        header matches, attempt the optional inline amount group first, then
+        fall back to the very next line as a standalone price.  If neither
+        yields a parseable amount the header line is consumed (advance=1) to
+        prevent the main loop from stalling, and a warning is logged.
+
+        NOTE on gross_up:
+            Both discount types on Continente reflect a price already deducted
+            from the printed item total.  Callers must pass gross_up=True to
+            _distribute_discount() so the original shelf price is restored.
 
         Args:
             section_lines: The full list of lines in the items section.
@@ -353,18 +373,20 @@ class ContinenteParser(BaseParser):
             return None, 0
 
         line = section_lines[idx].strip()
-        m = self._RE_DESCONTO_DIRETO.match(line)
+
+        # Try DESCONTO DIRETO first, then POUPANCA.
+        m = self._RE_DESCONTO_DIRETO.match(line) or self._RE_POUPANCA.match(line)
         if not m:
             return None, 0
 
-        # Try same-line amount first (e.g. "DESCONTO DIRETO 0,45").
+        # Try same-line amount (optional group in the regex).
         amount_str = m.group("amount")
         if amount_str:
             amount = self.normalise_price(amount_str)
             if amount is not None:
                 return amount, 1
 
-        # Fall back to the next line (e.g. "DESCONTO DIRETO" / "0,45").
+        # Fall back to the next line as a standalone price.
         if idx + 1 < len(section_lines):
             next_line = section_lines[idx + 1].strip()
             if self._RE_PRICE_ONLY.match(next_line):
@@ -372,12 +394,15 @@ class ContinenteParser(BaseParser):
                 if amount is not None:
                     return amount, 2
 
-        # DESCONTO DIRETO line found but no parseable amount — log and consume
-        # the header line to prevent the main loop from stalling on it.
+        # Discount header found but no parseable amount — log and consume the
+        # header line to prevent the main loop from stalling on it.
         self.log_parse_warning(
-            line, "DESCONTO DIRETO line found but no amount could be parsed"
+            line, "discount line found but no amount could be parsed"
         )
         return None, 1
+
+    # Kept as an alias for any callers that may reference the old name.
+    _peek_desconto_direto = _peek_discount_line
 
     def _find_items_section(self) -> tuple[Optional[int], Optional[int]]:
         """

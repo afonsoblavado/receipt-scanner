@@ -152,6 +152,8 @@ receipt-scanner/
 
 Total unit tests: **205** (all passing). Run with: `rs\Scripts\python.exe -m pytest tests/ -m "not integration" -v`
 
+> Note: The discount feature added 2026-05 touches 4 existing tests in `test_parsers.py` (updated to assert gross prices + `discount` field for Continente gross_up semantics) but did not change the total test count.
+
 5 integration tests guarded with `@pytest.mark.integration` — skipped automatically unless `GOOGLE_APPLICATION_CREDENTIALS` is set, safe for offline CI. Run with: `pytest -m integration -v`
 
 ---
@@ -207,10 +209,6 @@ Manual enrichment lookup table. One row per unique `(raw_name, store)` combinati
 
 UNIQUE CONSTRAINT: `(raw_name, store)`
 
-**Migration note:** if upgrading an existing database, run:
-```sql
-ALTER TABLE products ADD COLUMN weight REAL;
-```
 
 ### TABLE: purchases
 
@@ -227,7 +225,8 @@ The main analysis table. One row per individual item bought. Flat structure — 
 | category | TEXT | NOT NULL, DEFAULT `'uncategorised'` |
 | price_unit | REAL | NULL (€/kg — rounded to 2dp at schema level — only for weighted items) |
 | weight | REAL | NULL (kg per unit — only for weighted items) |
-| total_price | REAL | NOT NULL (price for this individual unit in euros) |
+| total_price | REAL | NOT NULL (shelf/gross price in euros — for Continente with POUPANCA/DESCONTO DIRETO, this is the receipt-printed price PLUS the discount, restoring the pre-promotion shelf price; for Pingo Doce and items with no discount, this equals the printed price) |
+| discount | REAL | NOT NULL, DEFAULT 0.0 (per-unit discount in euros; 0.0 = no discount; for bundles, the receipt discount divided equally across all emitted rows, rounded to 2 d.p.) |
 | energy_kcal | REAL | NULL (per 100g) |
 | fat | REAL | NULL (per 100g) |
 | saturated_fat | REAL | NULL (per 100g) |
@@ -250,7 +249,18 @@ When the receipt explicitly states a unit price (e.g. `1,015 X 2,49  2,53`), the
 
 **Warning business rule:** the 10% sanity check on unit price calls `flag_item_warning()` which logs the concern AND attaches the reason string to `ParsedItem.warnings`. The item is still saved to the database. In the review step, items with non-empty `warnings` are highlighted in yellow in the terminal table, and a warnings panel shows the full message below the table. Lines that cannot be parsed at all produce no `ParsedItem` (they are silently skipped); `log_parse_warning()` is called for those.
 
-Discount lines (`POUPANCA`, `DESCONTO DIRETO`) are skipped. The adjacent item price is stored as printed. Discounts are not tracked per item.
+**Discount tracking (added 2026-05):**
+
+Discount lines are now detected, parsed, and stored per purchase row. The behaviour differs by store:
+
+- **Continente (`POUPANCA`, `DESCONTO DIRETO`) — `gross_up=True`:** The receipt prints the NET (already-discounted) price. The parser detects the discount line that follows the item, adds it back to restore the shelf (gross) price in `total_price`, and records the per-unit discount in `discount`. What was actually charged = `total_price − discount` = receipt-printed price.
+  - Example: item shows `5,49 €`, `POUPANCA 2,50` follows → `total_price = 7,99`, `discount = 2,50`, effective charge = `5,49`.
+- **Pingo Doce (`Poupança Imediata`) — `gross_up=False`:** The receipt prints the GROSS (full shelf) price. The discount is subtracted at the till. `total_price` is stored as printed; `discount` records the per-unit savings. What was charged = `total_price − discount`.
+  - Example: item shows `4,59 €`, `Poupança Imediata (0,20)` follows → `total_price = 4,59`, `discount = 0,20`, effective charge = `4,39`.
+
+For bundle items (NxWG, NU, integer-qty), the receipt-level discount is distributed evenly across all emitted rows via `BaseParser._distribute_discount()` (rounded to 2 d.p. per row).
+
+The review table shows a `Discount €` column and a `(saved €X.XX)` annotation in the summary line. `ParsedReceipt.effective_total` (sum of `total_price − discount` per item) is used for the receipt total match check instead of `computed_total`, since `TOTAL A PAGAR` is the post-discount net.
 
 ---
 
@@ -499,7 +509,9 @@ Fields (all have documented valid ranges in the source):
 
 Seven Pydantic models:
 
-**`ParsedItem`** — Intermediate type produced by parsers and consumed by the repository and review step. Contains only item-level facts: `raw_name`, `total_price`, `weight`, `price_unit`, `weight_from_name`, `warnings`. No `receipt_id`, `date`, or `store`. This is the parser-to-repository contract.
+**`ParsedItem`** — Intermediate type produced by parsers and consumed by the repository and review step. Contains only item-level facts: `raw_name`, `total_price`, `weight`, `price_unit`, `weight_from_name`, `warnings`, `discount`. No `receipt_id`, `date`, or `store`. This is the parser-to-repository contract.
+
+`discount: float = 0.0` — per-unit discount in euros (non-negative). Zero is the natural "no discount" state. For Continente items, `total_price` has already been gross-upped to the shelf price; for Pingo Doce items, `total_price` is the printed gross price. In both cases the net charged amount = `total_price − discount`.
 
 `weight_from_name: bool` — `True` when `weight` was extracted from a token embedded in the product name (e.g. `400G`, `1KG`, NxWG `4X160G`). These are canonical per-unit package weights. The repository uses this flag to auto-populate `products.weight` at receipt processing time (only if currently `NULL`). `False` for till measurements (decimal kg from the receipt qty/price line, e.g. CLEMENTINA 1.015 kg), NU-only tokens, or items with no weight.
 
@@ -509,7 +521,7 @@ Seven Pydantic models:
 
 **`ProductCreate` / `ProductRead`** — Product enrichment model. `raw_name` validated non-empty. `store` validated against the same supported set.
 
-**`PurchaseCreate` / `PurchaseRead`** — Persistence-side purchase model. `receipt_id: int` is required (no default — construction must wait until the receipt is saved). `@field_validator` on `price_unit` rounds to 2 decimal places using half-up rounding (`Decimal` + `ROUND_HALF_UP`) — consistent with `BaseParser.compute_price_unit()`. `total_price` must be positive. `store` validated lowercase. `category` defaults to `"uncategorised"`.
+**`PurchaseCreate` / `PurchaseRead`** — Persistence-side purchase model. `receipt_id: int` is required (no default — construction must wait until the receipt is saved). `@field_validator` on `price_unit` rounds to 2 decimal places using half-up rounding (`Decimal` + `ROUND_HALF_UP`) — consistent with `BaseParser.compute_price_unit()`. `total_price` must be positive. `store` validated lowercase. `category` defaults to `"uncategorised"`. `discount: float = 0.0` — validated non-negative and rounded to 2 decimal places (half-up) via `@field_validator("discount")`; matches the 2 d.p. storage precision for euro-denominated discounts.
 
 Create models: no `id`, no `created_at`. Read models: inherit from Create, add `id` and `created_at`, with `model_config = {"from_attributes": True}`.
 
@@ -523,7 +535,7 @@ Three ORM models: `Receipt`, `Product`, `Purchase`.
 
 - **`Receipt`:** `UniqueConstraint("image_path")` — prevents duplicate receipt processing. `cascade="all, delete-orphan"` on purchases relationship. `ocr_text: Mapped[str | None]` (nullable — see DB schema section for migration note).
 - **`Product`:** `UniqueConstraint("raw_name", "store")`.
-- **`Purchase`:** `ForeignKey("receipts.id", ondelete="CASCADE")`. Relationship back to `Receipt`.
+- **`Purchase`:** `ForeignKey("receipts.id", ondelete="CASCADE")`. Relationship back to `Receipt`. `discount: Mapped[float]` — `NOT NULL DEFAULT 0.0`; added 2026-05 (migration: `ALTER TABLE purchases ADD COLUMN discount REAL NOT NULL DEFAULT 0.0;`).
 
 **`init_db()`:** creates all tables if they do not exist; safe to call on every startup.
 
@@ -539,7 +551,7 @@ All database operations live here. No other file touches the database directly.
 
 **`get_session()`** — `@contextmanager`. Commits on success, rolls back on exception, always closes. Private to this module.
 
-**`save_receipt_with_items(receipt: ReceiptCreate, items: list[ParsedItem]) → tuple[int, int]`** — the only public write entry point. Single atomic transaction: duplicate guard → insert receipt (flush for id) → for each `ParsedItem`, get-or-create product, assemble `PurchaseCreate`, build ORM row → bulk insert all purchases → commit. Returns `(receipt_id, purchases_saved)`. At insert time, `products.weight` is auto-populated if `item.weight_from_name=True` and the product's weight is currently `NULL` (weight embedded in product name, e.g. `400G` → canonical package weight). All other enrichment fields remain the exclusive responsibility of `propagate_product_enrichment()`.
+**`save_receipt_with_items(receipt: ReceiptCreate, items: list[ParsedItem]) → tuple[int, int]`** — the only public write entry point. Single atomic transaction: duplicate guard → insert receipt (flush for id) → for each `ParsedItem`, get-or-create product, assemble `PurchaseCreate` (including `discount=item.discount`), build ORM row → bulk insert all purchases → commit. Returns `(receipt_id, purchases_saved)`. At insert time, `products.weight` is auto-populated if `item.weight_from_name=True` and the product's weight is currently `NULL` (weight embedded in product name, e.g. `400G` → canonical package weight). All other enrichment fields remain the exclusive responsibility of `propagate_product_enrichment()`.
 
 **`_get_or_create_product(session, raw_name, store) → Product`** — private helper. Accepts the active session (no nested sessions, no `DetachedInstanceError`). Inserts bare product row on first encounter.
 
@@ -632,6 +644,8 @@ Abstract base class. `store: str = ""` class attribute. `__init__` takes `ocr_te
 
 **Shared utility methods** (concrete; subclasses inherit):
 
+- **`_distribute_discount(items, total_discount, gross_up=False) → list[ParsedItem]`** — distributes a receipt-level discount evenly across a list of `ParsedItem` objects (one item or multiple rows from a bundle). `per_row = round_half_up(total_discount / len(items), decimals=2)`. When `gross_up=False` (Pingo Doce): only `discount` is set; `total_price` is unchanged. When `gross_up=True` (Continente): `total_price += per_row` (shelf price restored), `price_unit` recomputed if weight is present, `discount = per_row`. Returns a new list of `ParsedItem` copies (does not mutate the originals).
+
 - **`normalise_price(price_str) → float | None`** — converts Portuguese comma-decimal strings (`"1,89"`) to Python floats. Returns `None` on failure (lets the caller decide if a missing price is fatal).
 
 - **`round_half_up(value, decimals=2) → float`** — rounds using conventional half-up rounding via `Decimal` + `ROUND_HALF_UP`. Used instead of Python's built-in `round()` which uses banker's rounding (round-half-to-even) and gives counterintuitive results for monetary values.
@@ -671,7 +685,7 @@ Inherits `BaseParser`. `store = "continente"`.
   - END: first line starting with `"TOTAL A PAGAR"`
 - Every item line starts with a VAT prefix: `(A)`, `(B)`, `(C)`, or `<C>` — stripped immediately
 - Category headers (e.g. `"Mercearia Doce:"`, `"Padaria:"`) end with `:` and are skipped
-- Discount lines (`POUPANCA`, `DESCONTO DIRETO`) are skipped — retail prices stored as printed
+- Discount lines (`POUPANCA`, `DESCONTO DIRETO`) are consumed as look-aheads and applied with `gross_up=True` (see PRICING LOGIC section)
 
 **Three item patterns:**
 
@@ -690,6 +704,7 @@ The short form of Pattern 1 (`5 X 0,20` with total on a third line) is also hand
 - `_should_skip_line(line) → bool`
 - `_parse_with_qty_line(name_raw, qty_match, total_override) → list[ParsedItem] | None`
 - `_parse_single_line_item(name_raw) → list[ParsedItem] | None`
+- `_peek_discount_line(section_lines, idx) → tuple[float|None, int]` — checks whether `section_lines[idx]` is a `DESCONTO DIRETO` or `POUPANCA` discount line and returns `(amount, lines_consumed)`. Tries the inline amount first, then falls back to the next line as a standalone price. Returns `(None, 0)` if the line is not a discount header.
 
 **Regex constants (compiled at class level):**
 
@@ -702,7 +717,9 @@ The short form of Pattern 1 (`5 X 0,20` with total on a third line) is also hand
 - `_RE_QTY_LINE_FULL` — full 3-field qty/price line: `qty X unit total`; uses `^` anchor because Continente always places the qty block on its own dedicated line, never inline with the product name
 - `_RE_NxWG_IN_NAME` — `NxWG` embedded qty+weight token (`4X160G`, `3*90G`); uses `\b` word boundaries (Continente weight tokens are always cleanly delimited)
 - `_RE_DATE` — `DD/MM/YYYY`
-- `_RE_SKIP_LINE` — discount/savings lines
+- `_RE_SKIP_LINE` — currently a no-op (`^$`); POUPANCA and DESCONTO DIRETO were removed from this skip list and are now handled by `_peek_discount_line()`
+- `_RE_DESCONTO_DIRETO` — matches `DESCONTO DIRETO` with optional inline amount
+- `_RE_POUPANCA` — matches `POUPAN[CÇ]A` with optional inline amount (handles both spellings)
 
 **`parse_total()` — grand total extraction:**
 
@@ -724,8 +741,8 @@ Inherits `BaseParser`. `store = "pingo_doce"`.
   - START: line containing `"Artigos"` (case-insensitive) — parser scans forward to first VAT-prefix line to skip any intervening category header
   - END: first line containing `"Resumo"` (case-insensitive)
 - Every item line starts with a VAT prefix: `E` (exempt) or `C` (standard rate), optionally followed by a period (`C.` — OCR noise) — stripped immediately
-- Non-prefixed lines (category headers, `Poupança Imediata`, discount value lines, blank lines) are all skipped by the single VAT-prefix rule
-- Discounts (`Poupança Imediata`) have no VAT prefix → automatically skipped — retail prices stored as printed
+- Non-prefixed lines (category headers, blank lines) are skipped by the single VAT-prefix rule
+- Discounts (`Poupança Imediata`) have no VAT prefix so are not matched as item lines. The parser explicitly detects them via `_peek_poupanca_imediata()` as a look-ahead after each item, and applies the discount with `gross_up=False` (receipt prints gross/shelf price; effective charge = printed − discount)
 
 **Two name tokens:**
 
@@ -750,6 +767,7 @@ Both comma (`1,29`) and period (`1.29`) decimal separators are accepted in price
 - `_parse_with_qty_match(name_raw, qty_match, total_override) → list[ParsedItem] | None`
 - `_parse_name_with_price(name_part, total_price) → list[ParsedItem] | None` — handles NxWG (sub-case 1), NU (sub-case 2), and single/weighted units (sub-case 3) in priority order
 - `is_section_header(line) → bool` — overrides base class; adds Pingo Doce-specific header keywords (`"PINGO DOCE"`, `"NIF:"`, `"ARTIGOS"`, `"RESUMO"`, `"TOTAL"`, etc.)
+- `_peek_poupanca_imediata(section_lines, idx) → tuple[float|None, int]` — checks whether `section_lines[idx]` is a `Poupança Imediata` line and returns `(amount, lines_consumed)`. Handles same-line `"Poupança Imediata ( 1,50 )"` (lines_consumed=1) and two-line layout with amount on next line (lines_consumed=2). Returns `(None, 0)` if not a discount line.
 
 **Regex constants (compiled at class level):**
 
@@ -763,7 +781,9 @@ Both comma (`1,29`) and period (`1.29`) decimal separators are accepted in price
 - `_RE_NxWG_IN_NAME` — modified NxWG regex without trailing `\b` and with `(?<!\d)` leading boundary (needed because brand suffixes are glued to weight tokens: e.g. `4X170GPD`)
 - `_RE_NU_IN_NAME` — `NU` unit-count token (`10U`, `6U`)
 - `_RE_DATE` — named-group alternation: `(?P<dmy>\d{2}/\d{2}/\d{4})|(?P<iso>\d{4}-\d{2}-\d{2})` — matches either `DD/MM/YYYY` or `YYYY-MM-DD`
-- `_RE_TOTAL_A_PAGAR` — `^TOTAL\s+A\s+PAGAR\b` (case-insensitive). Replaced the previous broad `^Total\b` regex (`_RE_TOTAL_LINE`) because the Pingo Doce `Resumo` section contains three distinct `Total` lines (`TOTAL` = pre-discount subtotal, `TOTAL POUPANÇA` = savings, `TOTAL A PAGAR` = final amount paid). A broad match would return the wrong value. `_RE_TOTAL_A_PAGAR` targets only the final charged amount.
+- `_RE_TOTAL_A_PAGAR` — `^TOTAL\s+A\s+PAGAR\b` (case-insensitive). Targets only the final charged amount (not the pre-discount `TOTAL` or `TOTAL POUPANÇA` lines also present in the Resumo section).
+- `_RE_POUPANCA_IMEDIATA` — `^Poupan[çc]a\s+Imediata` (case-insensitive + Unicode). Matches both cedilla spellings.
+- `_RE_POUPANCA_AMOUNT` — `\(\s*(?P<amount>[\d,\.]+)\s*\)$`. Matches a parenthesised amount at the end of a line. No `^` anchor — uses `.search()` so it finds the amount inline on the Poupança header line. `$` anchor prevents matching trailing content.
 
 **`parse_total()` — grand total extraction:**
 
@@ -815,8 +835,8 @@ The OCR pipeline, all parsers, `ParsedReceipt`, `commit_receipt()`, the entire d
 
 **`display_receipt_table(parsed: ParsedReceipt) → None`** — display-only half of the review step. Renders in order:
 1. **Header panel** — store name, purchase date, image filename.
-2. **Items table** — one row per `ParsedItem`: `#`, raw name, weight (kg), total (€), €/kg, `⚠` indicator. Yellow row style for items with warnings.
-3. **Summary line** — item count · warning count · total check (`MATCH ✓` / `MISMATCH ✗` / `not available`), colour-coded.
+2. **Items table** — one row per `ParsedItem`: `#`, raw name, weight (kg), total (€), **discount (€)** (green text; `—` when zero), €/kg, `⚠` indicator. Yellow row style for items with warnings.
+3. **Summary line** — item count · warning count · total check (`MATCH ✓` / `MISMATCH ✗` / `not available`) using `effective_total`; `(saved €X.XX)` annotation when total savings > 0, colour-coded.
 4. **Warnings panel** — full warning messages for all flagged items; only rendered when at least one warning exists.
 
 Extracted from `review_receipt()` as a standalone public function so Jupyter notebook cells can call the display logic without triggering the blocking `console.input()` prompt.
@@ -846,8 +866,9 @@ Returns `True` if review should be bypassed. When `True`, `review_receipt()` log
 **`ProcessingResult`** — `@dataclass`. Fields: `image_path`, `success`, `purchases_saved`, `error`, `store`, `receipt_date`, `skipped`. `skipped=True` when the user aborted during the interactive review step — distinct from `success=False` caused by a genuine pipeline failure, so the CLI summary can display them separately with a different symbol (`◎`).
 
 **`ParsedReceipt`** — `@dataclass`. Intermediate container produced by `parse_receipt()` and consumed by the review step and `commit_receipt()`. Fields: `image_path`, `store`, `receipt_date`, `receipt_create`, `items`, `receipt_total`. Computed properties:
-- `computed_total` — `round(sum(item.total_price for item in items), 2)`. Rounded to 2 d.p. to absorb harmless IEEE 754 accumulation.
-- `total_match_status → True | False | None` — `True` when `|computed_total − receipt_total| ≤ 0.02€`, `False` when the gap is larger, `None` when `receipt_total` is `None`. The ±0.02€ tolerance absorbs harmless rounding from NxWG/NU per-unit splits without masking real mis-parses (≥10₢ gap).
+- `computed_total` — `round(sum(item.total_price for item in items), 2)`. Sum of gross/shelf prices (pre-discount). Useful for full-price analytics; NOT suitable for comparing against the receipt's `TOTAL A PAGAR` because that is post-discount.
+- `effective_total` — `round(sum(item.total_price - item.discount for item in items), 2)`. Net amount actually charged. Used by `total_match_status` and displayed in the review table summary.
+- `total_match_status → True | False | None` — `True` when `|effective_total − receipt_total| ≤ 0.02€`, `False` when the gap is larger, `None` when `receipt_total` is `None`. Uses `effective_total` (not `computed_total`) because `TOTAL A PAGAR` is the post-discount amount. The ±0.02€ tolerance absorbs harmless rounding from NxWG/NU per-unit splits without masking real mis-parses (≥10₢ gap).
 - `warned_items → list[tuple[int, ParsedItem]]` — items that carry at least one warning, as (1-based row index, item) pairs. The row index matches the review table display so users can reference `"Row 3"`.
 
 **`detect_store(ocr_text) → type[BaseParser] | None`** — scans first 20 lines (uppercased) for any key in `STORE_IDENTIFIERS`. Uses substring match (`in`) not exact equality — store name may appear with extra text on the same line. Returns parser class or `None`.
@@ -909,11 +930,11 @@ Imports: `init_db`, `get_all_purchases`, `propagate_product_enrichment`, `parse_
 
 **`TestBaseParserUtilities`** (29 tests): `normalise_price` (5), `normalise_weight` (6), `round_half_up` (4), `compute_price_unit` (3, includes Decimal vs float precision proof), `extract_weight_from_name` (4), `_strip_weight_from_name` (3), `clean_product_name` (4).
 
-**`TestContinenteParser`** (18 tests): Date extraction (2), item count (1), Pattern 3 NxWG with `*` separator (5), single unit inline price+weight (2), single unit price on next line (1), single unit no weight (1), POUPANCA skip (1), category header skip (1), Pattern 2 full form (1), Pattern 2 short form + third-line total (1), uppercase guarantee (1), empty section → `[]` (1).
+**`TestContinenteParser`** (18 tests): Date extraction (2), item count (1), Pattern 3 NxWG with `*` separator (5), single unit inline price+weight (2), single unit price on next line (1), single unit no weight + POUPANCA gross_up (`total_price` = printed + discount, `discount` field set) (1), POUPANCA not in output as ParsedItem (1), category header skip (1), Pattern 2 full form (1), Pattern 2 short form + third-line total (1), uppercase guarantee (1), empty section → `[]` (1).
 
-**`TestPingoDoceParser`** (22 tests): Date extraction — `DD/MM/YYYY` (1) + `YYYY-MM-DD` ISO format (1) + no-date ValueError (1), item count (1), Format B inline price+weight (1), Format B no weight (1), Format B weight glued to brand code (1), Format C NU token (3), Format A inline qty block (1), Format D short qty + third-line total (1), Format C no weight (1), NxWG no trailing boundary (2), Format C weight in name (1), NU × integer qty (2), discount skip (1), category skip (1), uppercase guarantee (1), empty section → `[]` (1).
+**`TestPingoDoceParser`** (22 tests): Date extraction — `DD/MM/YYYY` (1) + `YYYY-MM-DD` ISO format (1) + no-date ValueError (1), item count (1), Format B inline price+weight (1), Format B no weight (1), Format B weight glued to brand code (1), Format C NU token (3), Format A inline qty block (1), Format D short qty + third-line total (1), Format C no weight (1), NxWG no trailing boundary (2), Format C weight in name (1), NU × integer qty (2), Poupança Imediata not in output as ParsedItem (1), category skip (1), uppercase guarantee (1), empty section → `[]` (1).
 
-**`TestContinenteColumnLayout`** (6 tests): Tests the post-reconstruction text produced for a two-column Continente receipt. Uses `continente_column_layout.txt` fixture — a receipt where right-column prices have been correctly placed on the same line as their quantity expressions (as reconstruction produces). Covers: item count (1), price on same line as qty (1), weighted item with price_unit (1), DESCONTO skip (1), full `parse_items()` list (1), date extraction (1).
+**`TestContinenteColumnLayout`** (6 tests): Tests the post-reconstruction text produced for a two-column Continente receipt. Uses `continente_column_layout.txt` fixture — a receipt where right-column prices have been correctly placed on the same line as their quantity expressions (as reconstruction produces). Covers: item count (1), price on same line as qty (1), weighted item with price_unit (1), DESCONTO DIRETO consumed as discount look-ahead for MANGA (gross_up=True: `total_price = 2,21 + 0,45 = 2,66`, `discount = 0,45`) (1), full `parse_items()` list (1), date extraction (1).
 
 **`TestWeightFromName`** (15 tests): Verifies that `ParsedItem.weight_from_name` is `True` exactly when weight was extracted from a token in the product name, and `False` in all other cases. Continente cases (6): NxWG token `3*90G` (1), standalone `50G` in name (1), `1KG` in name with price on next line (1), Pattern 2 full form till weight (1), Pattern 2 short form till weight (1), no weight at all (1). Pingo Doce cases (9): standalone `150G` (1), weight glued to brand code `PD400G` (1), NxWG `4X170GPD` (1), standalone `170G` with next-line price (1), inline till weight (1), short-form till weight (1), NU-only no weight (1), no weight (1), NU × integer qty no weight (1).
 
@@ -1027,7 +1048,7 @@ Uses `SimpleNamespace` mock objects to simulate Vision API word bounding boxes w
 
 Real OCR fixture for Continente parser tests. Date: 26/03/2026. Source: `Nro:FS AAI303/101892`.
 
-Covers: NxWG token `3*90G` (with `*` OCR variant), single unit inline price+weight, single unit price on next line, single unit no weight, POUPANCA discount skip, category headers ending in `:`, Pattern 2 full form (`0,270 X 3,49 0,94`), Pattern 2 short form (`0,550 X 2,49` / total on third line).
+Covers: NxWG token `3*90G` (with `*` OCR variant), single unit inline price+weight, single unit price on next line, single unit no weight + POUPANCA gross_up (discount look-ahead consumed; `total_price` restored to shelf price), category headers ending in `:`, Pattern 2 full form (`0,270 X 3,49 0,94`), Pattern 2 short form (`0,550 X 2,49` / total on third line).
 
 Parser output: 8 individual units across 6 distinct products.
 

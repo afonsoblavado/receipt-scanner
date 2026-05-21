@@ -153,8 +153,8 @@ def display_receipt_table(parsed: "ParsedReceipt") -> None:
         weight_str   = f"{item.weight:.3f}" if item.weight is not None else "—"
         price_str    = f"{item.total_price:.2f}"
         # Show discount in green (positive = money saved) or — when zero.
-        # 4 d.p. matches the storage precision for per-unit distributed discounts.
-        discount_str = f"[green]{item.discount:.4f}[/green]" if item.discount > 0 else "—"
+        # 2 d.p. matches the storage/display precision for euro-denominated discounts.
+        discount_str = f"[green]{item.discount:.2f}[/green]" if item.discount > 0 else "—"
         pu_str       = f"{item.price_unit:.2f}" if item.price_unit is not None else "—"
         warn_str     = "[yellow]⚠[/yellow]" if has_warning else ""
 

@@ -492,13 +492,17 @@ class TestContinenteParser:
 
     def test_single_unit_no_weight(self, continente_items):
         """
-        '(C) SNACK BAT OND C/SAL FORNO LAY S 1,69'
+        '(C) SNACK BAT OND C/SAL FORNO LAY S 1,69' / 'POUPANCA' / '0,70'
         No weight token; weight and price_unit must both be None.
-        The POUPANCA discount line following this item must be skipped.
+        The POUPANCA discount (0,70) is now applied with gross_up=True:
+          total_price = 1.69 + 0.70 = 2.39 (shelf/gross price)
+          discount    = 0.70
+          effective price charged = 2.39 - 0.70 = 1.69 (matches receipt)
         """
         rows = _by_name(continente_items, "SNACK BAT OND C/SAL FORNO LAY S")
         assert len(rows) == 1
-        assert rows[0].total_price == pytest.approx(1.69)
+        assert rows[0].total_price == pytest.approx(2.39)
+        assert rows[0].discount == pytest.approx(0.70)
         assert rows[0].weight is None
         assert rows[0].price_unit is None
 
@@ -506,9 +510,9 @@ class TestContinenteParser:
 
     def test_poupanca_line_not_in_output(self, continente_items):
         """
-        The fixture contains a 'POUPANCA 0,70' discount block.
-        Neither 'POUPANCA' nor its amount must appear as a ParsedItem —
-        discount lines are skipped; retail prices are stored as printed.
+        The fixture contains a 'POUPANCA' / '0,70' discount block.
+        POUPANCA is consumed as a discount look-ahead (gross_up=True) and
+        must not appear as a ParsedItem in the output.
         """
         names = _unique_names(continente_items)
         assert not any("POUPANCA" in name for name in names)
@@ -938,18 +942,24 @@ class TestContinenteColumnLayout:
     def test_correct_item_count(self, column_layout_items):
         """
         The fixture produces exactly 3 items: MANGA, CLEMENTINA, and UVA.
-        DESCONTO DIRETO and its amount (0,45) are both skipped.
+        DESCONTO DIRETO and its amount (0,45) are consumed as a discount
+        look-ahead for MANGA and do not become ParsedItems.
         """
         assert len(column_layout_items) == 3
 
     def test_manga_parsed_correctly(self, column_layout_items):
         """
         MANGA has no weight token and no quantity line — just a price on the
-        next OCR line (2,21).  It must be stored as a single item, no weight.
+        next OCR line (2,21), followed by 'DESCONTO DIRETO' / '0,45'.
+        The discount is applied with gross_up=True:
+          total_price = 2.21 + 0.45 = 2.66 (shelf/gross price)
+          discount    = 0.45
+          effective price charged = 2.66 - 0.45 = 2.21 (matches receipt)
         """
         rows = _by_name(column_layout_items, "MANGA")
         assert len(rows) == 1
-        assert rows[0].total_price == pytest.approx(2.21)
+        assert rows[0].total_price == pytest.approx(2.66)
+        assert rows[0].discount == pytest.approx(0.45)
         assert rows[0].weight is None
         assert rows[0].price_unit is None
 
