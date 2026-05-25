@@ -8,14 +8,14 @@
 
 A Python CLI tool that:
 
-- Accepts a supermarket receipt image (JPG/PNG) **or a digital PDF invoice** (Continente online orders)
+- Accepts a supermarket receipt image (JPG/PNG) or a digital PDF invoice (Continente online orders)
 - Extracts raw text using Google Cloud Vision OCR (images) or pdfplumber direct extraction (PDFs)
 - Applies coordinate-aware line reconstruction to fix two-column layout failures
 - Parses the reconstructed text into structured line items
 - Stores everything in a SQLite database
 - Can export the database to CSV
 
-This is both a useful personal tool and a learning project. Every technology choice is industry-relevant and future-proof. Code must be clean, readable, and heavily commented with docstrings that explain not just WHAT the code does but WHY each decision was made. This is a core requirement, not optional.
+This is both a useful personal tool and a learning project. Every technology choice is industry-relevant and future-proof. Code must be clean, readable, and heavily commented with docstrings that explain not just WHAT the code does but WHY each decision was made. This is a core requirement.
 
 ---
 
@@ -27,7 +27,7 @@ All receipt text is in Portuguese.
 
 **raw_name is always stored in uppercase** — OCR occasionally introduces mixed case; normalising to uppercase ensures consistent product table lookups since the unique key is `(raw_name, store)`.
 
-### raw_name token-preservation policy *(introduced 2026-05, revised 2026-05-19)*
+### raw_name token-preservation policy
 
 **Standalone weight tokens** (e.g. `400G`, `1KG`, `170ML`) are **preserved** in `raw_name` exactly as OCR produces them. They are never stripped before storage.
 
@@ -161,8 +161,6 @@ receipt-scanner/
 
 Total unit tests: **239** (all passing). Run with: `rs\Scripts\python.exe -m pytest tests/ -m "not integration" -v`
 
-> Note: The discount feature added 2026-05 touches 4 existing tests in `test_parsers.py` (updated to assert gross prices + `discount` field for Continente gross_up semantics) but did not change the total test count. The PDF invoice feature (2026-05) added 34 new tests in `test_continente_invoice_online_parser.py`.
-
 5 integration tests guarded with `@pytest.mark.integration` — skipped automatically unless `GOOGLE_APPLICATION_CREDENTIALS` is set, safe for offline CI. Run with: `pytest -m integration -v`
 
 ---
@@ -185,14 +183,6 @@ Pipeline/consultancy table only. Stores raw OCR output and image metadata. Never
 | created_at | TIMESTAMP | NOT NULL (timezone-aware UTC, auto-set on insert) |
 
 UNIQUE CONSTRAINT: `(image_path)` — prevents reprocessing the same receipt twice.
-
-**Existing databases:** when upgrading from before this refactoring, apply the following migration manually:
-```sql
-ALTER TABLE receipts DROP COLUMN raw_text;
-ALTER TABLE receipts DROP COLUMN raw_text_reconstructed;
-ALTER TABLE receipts ADD COLUMN ocr_text TEXT;
-```
-Note: `DROP COLUMN` requires SQLite 3.35.0+ (released 2021). If on an older SQLite version, recreate the table instead.
 
 ### TABLE: products
 
@@ -258,11 +248,12 @@ When the receipt explicitly states a unit price (e.g. `1,015 X 2,49  2,53`), the
 
 **Warning business rule:** the 10% sanity check on unit price calls `flag_item_warning()` which logs the concern AND attaches the reason string to `ParsedItem.warnings`. The item is still saved to the database. In the review step, items with non-empty `warnings` are highlighted in yellow in the terminal table, and a warnings panel shows the full message below the table. Lines that cannot be parsed at all produce no `ParsedItem` (they are silently skipped); `log_parse_warning()` is called for those.
 
-**Discount tracking (added 2026-05):**
+**Discount tracking:**
 
-Discount lines are now detected, parsed, and stored per purchase row. The behaviour differs by store:
+Discount lines are detected, parsed, and stored per purchase row. The behaviour differs by store:
 
-- **Continente (`POUPANCA`, `DESCONTO DIRETO`) — `gross_up=True`:** The receipt prints the NET (already-discounted) price. The parser detects the discount line that follows the item, adds it back to restore the shelf (gross) price in `total_price`, and records the per-unit discount in `discount`. What was actually charged = `total_price − discount` = receipt-printed price.
+- **Continente (`POUPANCA`, `DESCONTO DIRETO`) — `gross_up=True`:** The receipt prints the NET (already-discounted) price. The parser detects the discount line that follows the item, adds it back to restore the shelf (gross) price in `total_price`, and records the per-unit discount in `discount`.
+What was actually charged = `total_price − discount` = receipt-printed price.
   - Example: item shows `5,49 €`, `POUPANCA 2,50` follows → `total_price = 7,99`, `discount = 2,50`, effective charge = `5,49`.
 - **Pingo Doce (`Poupança Imediata`) — `gross_up=False`:** The receipt prints the GROSS (full shelf) price. The discount is subtracted at the till. `total_price` is stored as printed; `discount` records the per-unit savings. What was charged = `total_price − discount`.
   - Example: item shows `4,59 €`, `Poupança Imediata (0,20)` follows → `total_price = 4,59`, `discount = 0,20`, effective charge = `4,39`.
@@ -360,13 +351,9 @@ Parsers return `list[ParsedItem]`, not `list[PurchaseCreate]`. `PurchaseCreate` 
 
 ## IMAGE PREPROCESSING — DESKEWING
 
-> **Status: COMPLETE.** Algorithm validated in `sandbox-ocr-improvement.ipynb` and implemented in `ocr/deskew.py`. Read the notebook for the full experiment, including score comparisons and visualisations.
-
 ### Problem
 
 Receipt photos are rarely taken perfectly straight. Even a small clockwise tilt (e.g. +1.7°) misaligns the two-column layout so that item names (left column) and prices (right column) land on slightly different Y pixel rows. This defeats `ocr/layout.py`'s Y-proximity grouping: prices that should land on the same line as their quantity expressions instead end up on a separate line, reducing reconstruction accuracy.
-
-**Validated improvement (pingo_doce_1):** deskewing raised `sequence_similarity` from **0.193 → 0.240** in the sandbox experiments. Production default: `TARGET_TILT = -1.5°`.
 
 ### Strategy: TARGET_TILT
 
@@ -378,7 +365,7 @@ Rather than straightening to exactly 0°, all receipts are rotated to a small **
 
 `cv2.getRotationMatrix2D(center, angle, scale)` uses **image coordinates** (Y-axis points DOWN). A **positive** cv2 angle produces a **clockwise** visual rotation. This is the **opposite** of mathematical convention.
 
-**Correct formula:**
+**Formula:**
 ```python
 cv2_angle = target_tilt - measured_tilt
 ```
@@ -391,8 +378,6 @@ This handles all four scenarios with a single expression:
 | Zero | 0° | −2.0° | Apply full target directly |
 | Small negative, above target | −0.9° | −1.1° | Small additional CCW |
 | Below target | −2.5° | +0.5° | Small CW correction back to target |
-
-**The original bug (now fixed in sandbox):** a naïve `tilt × 2` formula and incorrect sign caused the rotation to move the receipt *further* from straight rather than correcting it.
 
 ### Algorithm
 
@@ -490,13 +475,13 @@ Currently registers one marker:
 
 ---
 
-### `config/settings.py` — COMPLETE
+### `config/settings.py`
 
 Uses `pydantic-settings BaseSettings`. Reads from `.env` automatically using `PROJECT_ROOT`-relative path (works from any working directory). No default fallback values — missing keys raise a clear error on startup. Singleton pattern: `settings = Settings()` instantiated once at import, used everywhere. Fields: `google_application_credentials`, `database_url`, `env`.
 
 ---
 
-### `config/deskew_settings.py` — COMPLETE
+### `config/deskew_settings.py`
 
 Dedicated `pydantic-settings` configuration for the deskewing algorithm. Kept separate from `config/settings.py` (single-responsibility: database/credential settings and image-processing tuning knobs are unrelated concerns). All parameters overridable via `DESKEW_*` environment variables in `.env`.
 
@@ -514,7 +499,7 @@ Fields (all have documented valid ranges in the source):
 
 ---
 
-### `models/schemas.py` — COMPLETE
+### `models/schemas.py`
 
 Seven Pydantic models:
 
@@ -536,7 +521,7 @@ Create models: no `id`, no `created_at`. Read models: inherit from Create, add `
 
 ---
 
-### `database/db.py` — COMPLETE
+### `database/db.py`
 
 SQLAlchemy 2.0 engine using `Mapped[]` / `mapped_column()` syntax. Engine created conditionally: `connect_args={"check_same_thread": False}` only when `DATABASE_URL` starts with `"sqlite"` — PostgreSQL-safe. `echo=True` in development. All `created_at` columns use `default=lambda: datetime.now(timezone.utc)` (timezone-aware, Python 3.12+ compliant).
 
@@ -552,7 +537,7 @@ No `get_session()` in this file — session lifecycle is owned entirely by `repo
 
 ---
 
-### `database/repository.py` — COMPLETE
+### `database/repository.py`
 
 All database operations live here. No other file touches the database directly.
 
@@ -570,7 +555,7 @@ All database operations live here. No other file touches the database directly.
 
 ---
 
-### `ocr/vision_client.py` — COMPLETE
+### `ocr/vision_client.py`
 
 Wraps Google Cloud Vision API. `extract_text_from_image(image_path) → OcrResult`. Uses `DOCUMENT_TEXT_DETECTION` (optimised for dense structured text). Raises `OCRError` (custom exception) for: file not found, API error, response-embedded error, empty OCR output. Google credentials loaded automatically via `GOOGLE_APPLICATION_CREDENTIALS` env var (Application Default Credentials pattern). Client initialised inside the function, not at module level — no credentials check on import.
 
@@ -586,7 +571,7 @@ class OcrResult:
 
 ---
 
-### `ocr/pdf_extractor.py` — COMPLETE
+### `ocr/pdf_extractor.py`
 
 Extracts machine-readable text from digital PDF invoices (Continente online orders) via `pdfplumber`. Returns an `OcrResult` — the same type returned by `vision_client.py` — so all downstream layers (store detection, parsers, repository) are completely unaware of the input source.
 
@@ -610,29 +595,7 @@ The `import pdfplumber` statement is deferred inside the function body (not at m
 
 ---
 
-### `ocr/layout.py` — COMPLETE
-
----
-
-### `ocr/deskew.py` — COMPLETE
-
-Single responsibility: given JPEG/PNG bytes, rotate the receipt to `target_tilt` and return corrected bytes. Knows nothing about the Vision API, parsers, or database. Public interface is one function plus the `DeskewResult` dataclass.
-
-**`DeskewResult` dataclass:**
-
-| Field | Type | Notes |
-|---|---|---|
-| `image_bytes` | `bytes` | Corrected JPEG bytes; equals input if no-op or fallback |
-| `measured_tilt` | `float` | Degrees; positive = clockwise lean; `0.0` if corners not found |
-| `cv2_angle_applied` | `float` | Degrees applied by `warpAffine`; `0.0` if below threshold or fallback |
-| `target_tilt` | `float` | The `target_tilt` setting that was active |
-| `corners_found` | `bool` | `False` triggers graceful fallback to original bytes |
-
-**`deskew_image(image_bytes, settings, *, source_label="") → DeskewResult`** — the only public function. Never raises. All exceptions caught internally; on failure a `WARNING` is logged and the original bytes are returned unchanged.
-
-**Private helpers:** `_preprocess()`, `_find_receipt_corners()`, `_measure_tilt()`.
-
-**Sign convention:** `cv2_angle = target_tilt − measured_tilt`. A positive cv2 angle rotates clockwise (Y-axis down in image coordinates). Documented and validated in `sandbox-ocr-improvement.ipynb`; its absence was the root bug in the original prototype.
+### `ocr/layout.py`
 
 Coordinate-aware line reconstruction for Google Cloud Vision output.
 
@@ -660,7 +623,29 @@ _Y_THRESHOLD_FACTOR: float = 0.2
 
 ---
 
-### `parsers/base_parser.py` — COMPLETE
+### `ocr/deskew.py`
+
+Single responsibility: given JPEG/PNG bytes, rotate the receipt to `target_tilt` and return corrected bytes. Knows nothing about the Vision API, parsers, or database. Public interface is one function plus the `DeskewResult` dataclass.
+
+**`DeskewResult` dataclass:**
+
+| Field | Type | Notes |
+|---|---|---|
+| `image_bytes` | `bytes` | Corrected JPEG bytes; equals input if no-op or fallback |
+| `measured_tilt` | `float` | Degrees; positive = clockwise lean; `0.0` if corners not found |
+| `cv2_angle_applied` | `float` | Degrees applied by `warpAffine`; `0.0` if below threshold or fallback |
+| `target_tilt` | `float` | The `target_tilt` setting that was active |
+| `corners_found` | `bool` | `False` triggers graceful fallback to original bytes |
+
+**`deskew_image(image_bytes, settings, *, source_label="") → DeskewResult`** — the only public function. Never raises. All exceptions caught internally; on failure a `WARNING` is logged and the original bytes are returned unchanged.
+
+**Private helpers:** `_preprocess()`, `_find_receipt_corners()`, `_measure_tilt()`.
+
+**Sign convention:** `cv2_angle = target_tilt − measured_tilt`. A positive cv2 angle rotates clockwise (Y-axis down in image coordinates). Documented and validated in `sandbox-ocr-improvement.ipynb`; its absence was the root bug in the original prototype.
+
+---
+
+### `parsers/base_parser.py`
 
 Abstract base class. `store: str = ""` class attribute. `__init__` takes `ocr_text: str`, stores it as `self.ocr_text`, and splits it into `self.lines`.
 
@@ -707,7 +692,7 @@ Abstract base class. `store: str = ""` class attribute. `__init__` takes `ocr_te
 
 ---
 
-### `parsers/continente_parser.py` — COMPLETE
+### `parsers/continente_parser.py`
 
 Inherits `BaseParser`. `store = "continente"`.
 
@@ -769,7 +754,7 @@ Tries the same-line token first, then falls back to the first token of the next 
 
 ---
 
-### `parsers/pingo_doce_parser.py` — COMPLETE
+### `parsers/pingo_doce_parser.py`
 
 Inherits `BaseParser`. `store = "pingo_doce"`.
 
@@ -833,25 +818,20 @@ Tries the same-line token first (only considered a price if there are ≥4 token
 
 ---
 
-### `parsers/lidl_parser.py` — EMPTY STUB (deliberately deferred)
+### `parsers/lidl_parser.py` — EMPTY STUB
 
 File exists but is entirely empty. Lidl is in the validator's supported store set (`"lidl"`) but has no implementation. The store will be added in a future iteration once real OCR samples are available.
 
 ---
 
-### `parsers/elcorteingles_parser.py` — NOT YET CREATED (deliberately deferred)
+### `parsers/elcorteingles_parser.py` — NOT YET CREATED
 
 El Corte Inglés is in the validator's supported store set (`"elcorteingles"`) and in `STORE_IDENTIFIERS` planning but has no parser file and no implementation. Will be added in a future iteration once real OCR samples are available.
 
 ---
 
-### `review/__init__.py` — COMPLETE
 
-Package marker. Exposes `review_receipt` at package level for clean imports.
-
----
-
-### `review/reviewer.py` — COMPLETE
+### `review/reviewer.py`
 
 Interactive terminal review step — the human-in-the-loop gate between parsing and the database write.
 
@@ -895,13 +875,13 @@ Returns `True` if review should be bypassed. When `True`, `review_receipt()` log
 
 ---
 
-### `batch/processor.py` — COMPLETE
+### `batch/processor.py`
 
 **`SUPPORTED_EXTENSIONS`** = `{".jpg", ".jpeg", ".png", ".pdf"}`
 
 **`STORE_IDENTIFIERS: dict[str, type[BaseParser]]`** — maps OCR header strings to parser classes. Currently: `"CONTINENTE"` → `ContinenteParser`, `"PINGO DOCE"` → `PingoDoceParser`. Adding a new store: one entry here + one new parser class; nothing else changes (open/closed principle).
 
-**`ProcessingResult`** — `@dataclass`. Fields: `image_path`, `success`, `purchases_saved`, `error`, `store`, `receipt_date`, `skipped`. `skipped=True` when the user aborted during the interactive review step — distinct from `success=False` caused by a genuine pipeline failure, so the CLI summary can display them separately with a different symbol (`◎`).
+**`ProcessingResult`** — `@dataclass`. Fields: `image_path`, `success`, `purchases_saved`, `error`, `store`, `receipt_date`, `skipped`, `ocr_text`. `skipped=True` when the user aborted during the interactive review step — distinct from `success=False` caused by a genuine pipeline failure, so the CLI summary can display them separately with a different symbol (`◎`). `ocr_text: Optional[str] = None` — populated on all failure paths that occur **after** OCR has already succeeded (store not detected, date parse failure, item parse failure, zero items), so callers can inspect the extracted text when diagnosing mid-pipeline errors.
 
 **`ParsedReceipt`** — `@dataclass`. Intermediate container produced by `parse_receipt()` and consumed by the review step and `commit_receipt()`. Fields: `image_path`, `store`, `receipt_date`, `receipt_create`, `items`, `receipt_total`. Computed properties:
 - `computed_total` — `round(sum(item.total_price for item in items), 2)`. Sum of gross/shelf prices (pre-discount). Useful for full-price analytics; NOT suitable for comparing against the receipt's `TOTAL A PAGAR` because that is post-discount.
@@ -909,14 +889,14 @@ Returns `True` if review should be bypassed. When `True`, `review_receipt()` log
 - `total_match_status → True | False | None` — `True` when `|effective_total − receipt_total| ≤ 0.02€`, `False` when the gap is larger, `None` when `receipt_total` is `None`. Uses `effective_total` (not `computed_total`) because `TOTAL A PAGAR` is the post-discount amount. The ±0.02€ tolerance absorbs harmless rounding from NxWG/NU per-unit splits without masking real mis-parses (≥10₢ gap).
 - `warned_items → list[tuple[int, ParsedItem]]` — items that carry at least one warning, as (1-based row index, item) pairs. The row index matches the review table display so users can reference `"Row 3"`.
 
-**`detect_store(ocr_text: str) → type[BaseParser] | None`** — scans first 20 lines (uppercased) for any key in `STORE_IDENTIFIERS`. Uses substring match (`in`) not exact equality — store name may appear with extra text on the same line. Returns parser class or `None`. Single parameter — no `identifiers` override — because `ContinenteParser` now handles all Continente input (both images and PDFs); no separate PDF-routing dict is needed.
+**`detect_store(ocr_text: str) → type[BaseParser] | None`** — two-phase scan for the store identifier. **Phase 1** joins the first 20 lines with a space and searches uppercased (store branding is normally at the top). **Phase 2** joins the full text with a space and repeats the scan if phase 1 finds nothing — handles layouts where the store name is printed at the bottom of the receipt (e.g. certain Pingo Doce formats). Both phases use substring match (`in`) so a store name appearing with extra text on the same line still matches. Lines are joined with a space so a store name split across two consecutive OCR lines (e.g. `"PINGO\nDOCE"`) collapses to a single-space string before matching. Returns parser class or `None`. Single parameter — no `identifiers` override — because `ContinenteParser` now handles all Continente input (both images and PDFs); no separate PDF-routing dict is needed.
 
 **`collect_image_paths(inputs) → list[Path]`** — resolves mixed file/folder inputs, filters by `SUPPORTED_EXTENSIONS`, deduplicates via `p.resolve()`. Non-recursive folder scan — receipts are a flat collection.
 
 **`parse_receipt(image_path) → tuple[ParsedReceipt | None, ProcessingResult | None]`** — first half of the two-step pipeline. Never raises; all failures returned as `ProcessingResult(success=False)`. Steps:
 1. **Extraction** — branches on file extension: `.pdf` → `extract_text_from_pdf()` (pdfplumber); everything else → `extract_text_from_image()` (Vision API + deskew + layout reconstruction). Both paths return `OcrResult`.
 2. Store detection → parser class
-3. Date parsing → `receipt_date`
+3. Date parsing → `receipt_date`. `ValueError` (no recognisable date pattern in the OCR text) logs a WARNING and falls back to `date.today()` so the receipt is not discarded — the warning surfaces in the review table for the user to verify before confirming. `parse_date()` and `parse_items()` are `@abstractmethod` so a parser subclass that omits either cannot be instantiated at all — no `NotImplementedError` guard is needed.
 4. Item parsing → `list[ParsedItem]`
 5. Grand total extraction via `parse_total()` → `receipt_total` (non-fatal; `None` on failure)
 6. Assemble `ReceiptCreate` and `ParsedReceipt`
@@ -929,7 +909,7 @@ Returns `(ParsedReceipt, None)` on success or `(None, ProcessingResult(success=F
 
 ---
 
-### `main.py` — COMPLETE
+### `main.py`
 
 Imports: `init_db`, `get_all_purchases`, `propagate_product_enrichment`, `parse_receipt`, `commit_receipt`, `process_receipt`, `collect_image_paths`, `ProcessingResult`, `ParsedReceipt` from `batch.processor`; `review_receipt` from `review.reviewer`. No direct repository or schema imports beyond what's needed.
 
@@ -950,7 +930,7 @@ Imports: `init_db`, `get_all_purchases`, `propagate_product_enrichment`, `parse_
 
 ---
 
-### `tests/test_parsers.py` — COMPLETE
+### `tests/test_parsers.py`
 
 90 tests across 5 classes. All passing. Run with: `pytest tests/test_parsers.py -v`
 
@@ -978,7 +958,7 @@ Imports: `init_db`, `get_all_purchases`, `propagate_product_enrichment`, `parse_
 
 ---
 
-### `tests/test_parse_total.py` — COMPLETE
+### `tests/test_parse_total.py`
 
 29 tests for `ContinenteParser.parse_total()` and `PingoDoceParser.parse_total()`. All passing. Run with: `pytest tests/test_parse_total.py -v`
 
@@ -1004,7 +984,7 @@ Imports: `init_db`, `get_all_purchases`, `propagate_product_enrichment`, `parse_
 
 ---
 
-### `tests/test_reviewer.py` — COMPLETE
+### `tests/test_reviewer.py`
 
 47 tests for `ParsedReceipt` computed properties (`computed_total`, `total_match_status`, `warned_items`), `_should_auto_confirm()`, and `review_receipt()`. All passing. Run with: `pytest tests/test_reviewer.py -v`
 
@@ -1032,11 +1012,23 @@ Imports: `init_db`, `get_all_purchases`, `propagate_product_enrichment`, `parse_
 
 ---
 
-### `tests/test_layout.py` — COMPLETE
+### `tests/test_layout.py`
+
+13 tests for `ocr/layout.py`. All passing. Run with: `pytest tests/test_layout.py -v`
+
+Uses `SimpleNamespace` mock objects to simulate Vision API word bounding boxes without touching the real API. Mocks mirror only the parts of the Vision proto that `reconstruct_lines_from_annotation` reads: `pages[*].blocks[*].paragraphs[*].words[*].bounding_box.vertices` and `.symbols`.
+
+**`TestReconstructLinesEdgeCases`** (3 tests): empty annotation → `None`, all-zero vertices → `None`, single word → that word as one line.
+
+**`TestReconstructLinesSingleLine`** (3 tests): two words at the same Y → one line; words at same Y but shuffled X → X-sorted output; words spanning a small Y range within threshold → merged to one line.
+
+**`TestReconstructLinesMultipleLines`** (2 tests): words on clearly separate Y levels → separate lines in correct order; zero-height bounding boxes (geometry noise) are excluded from threshold computation but still placed on a line.
+
+**`TestReconstructLinesColumnSplit`** (5 tests): the key regression scenario — a left-column quantity expression and a right-column total at the same Y midpoint merge onto one line, while the next item at a clearly different Y stays separate. Key test: `test_column_split_total_lands_on_qty_line` — verifies that `"2,53"` lands on the same line as `"1,015 X 2,49"` when their Y midpoints are within the threshold.
 
 ---
 
-### `tests/test_deskew.py` — COMPLETE
+### `tests/test_deskew.py`
 
 26 unit tests for `ocr/deskew.py`. All passing. Run with: `pytest tests/test_deskew.py -v`
 
@@ -1058,7 +1050,7 @@ Uses synthetic images generated with `numpy` + `cv2.imencode` — no real receip
 
 ---
 
-### `tests/test_deskew_integration.py` — COMPLETE
+### `tests/test_deskew_integration.py`
 
 5 integration tests using real receipt images and the live Vision API. All guarded with `@pytest.mark.integration` and skipped automatically when `GOOGLE_APPLICATION_CREDENTIALS` is not set.
 
@@ -1068,21 +1060,9 @@ Uses synthetic images generated with `numpy` + `cv2.imencode` — no real receip
 
 Reference texts (`_EXPECTED_PINGO_DOCE_1`, `_EXPECTED_CONTINENTE_1`) are copied verbatim from the sandbox notebook Cell 3.
 
-13 tests for `ocr/layout.py`. All passing.
-
-Uses `SimpleNamespace` mock objects to simulate Vision API word bounding boxes without touching the real API. Mocks mirror only the parts of the Vision proto that `reconstruct_lines_from_annotation` reads: `pages[*].blocks[*].paragraphs[*].words[*].bounding_box.vertices` and `.symbols`.
-
-**`TestReconstructLinesEdgeCases`** (3 tests): empty annotation → `None`, all-zero vertices → `None`, single word → that word as one line.
-
-**`TestReconstructLinesSingleLine`** (3 tests): two words at the same Y → one line; words at same Y but shuffled X → X-sorted output; words spanning a small Y range within threshold → merged to one line.
-
-**`TestReconstructLinesMultipleLines`** (2 tests): words on clearly separate Y levels → separate lines in correct order; zero-height bounding boxes (geometry noise) are excluded from threshold computation but still placed on a line.
-
-**`TestReconstructLinesColumnSplit`** (5 tests): the key regression scenario — a left-column quantity expression and a right-column total at the same Y midpoint merge onto one line, while the next item at a clearly different Y stays separate. Key test: `test_column_split_total_lands_on_qty_line` — verifies that `"2,53"` lands on the same line as `"1,015 X 2,49"` when their Y midpoints are within the threshold.
-
 ---
 
-### `tests/test_continente_invoice_online_parser.py` — COMPLETE
+### `tests/test_continente_invoice_online_parser.py`
 
 34 tests for `ContinenteParser` exercised with the online invoice fixture. All passing. Run with: `pytest tests/test_continente_invoice_online_parser.py -v`
 
@@ -1108,7 +1088,7 @@ Imports `ContinenteParser` aliased as `ContinenteInvoiceOnlineParser` — a deli
 
 ---
 
-### `tests/fixtures/continente_example.txt` — COMPLETE
+### `tests/fixtures/continente_example.txt`
 
 Real OCR fixture for Continente parser tests. Date: 26/03/2026. Source: `Nro:FS AAI303/101892`.
 
@@ -1118,7 +1098,7 @@ Parser output: 8 individual units across 6 distinct products.
 
 ---
 
-### `tests/fixtures/continente_column_layout.txt` — COMPLETE (NEW)
+### `tests/fixtures/continente_column_layout.txt`
 
 Fixture representing the **post-reconstruction** form of a two-column Continente receipt. This is the text that `ocr/layout.py` would produce — right-column prices already placed on the same line as their quantity expressions.
 
@@ -1128,7 +1108,7 @@ Used exclusively by `TestContinenteColumnLayout` in `test_parsers.py`.
 
 ---
 
-### `tests/fixtures/continente_invoice_online_example.txt` — COMPLETE
+### `tests/fixtures/continente_invoice_online_example.txt`
 
 Fixture representing the text that `pdfplumber.extract_text()` produces from a real Continente "Fatura Recibo" PDF invoice (online order delivered 10/05/2026). Used exclusively by `test_continente_invoice_online_parser.py`.
 
@@ -1146,7 +1126,7 @@ Covers all Continente item patterns in invoice context:
 
 ---
 
-### `tests/fixtures/pingo_doce_example.txt` — COMPLETE
+### `tests/fixtures/pingo_doce_example.txt`
 
 Real OCR fixture for Pingo Doce parser tests. Date: 28/03/2026.
 
@@ -1155,10 +1135,3 @@ Covers: Format B inline price with period decimal (`1.29`), Format B no weight (
 Parser output: 33 individual units across 10 distinct products.
 
 ---
-
-## WHAT IS NOT YET BUILT
-
-| Item | Status |
-|---|---|
-| `parsers/lidl_parser.py` | Deliberately deferred — file exists but empty |
-| `parsers/elcorteingles_parser.py` | Deliberately deferred — file does not exist yet |

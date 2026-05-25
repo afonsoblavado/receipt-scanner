@@ -103,6 +103,7 @@ class ProcessingResult:
     store: Optional[str] = None
     receipt_date: Optional[date] = None
     skipped: bool = False
+    ocr_text: Optional[str] = None
 
 
 @dataclass
@@ -221,28 +222,37 @@ def detect_store(ocr_text: str) -> Optional[type[BaseParser]]:
     """
     Scan the OCR text to identify which store the receipt is from.
 
-    Strategy: check the first 20 lines for any known store identifier string.
-    Receipts always print the store name near the top, so limiting the scan
-    avoids false positives from product names lower in the receipt.
+    Two-phase strategy:
+      Phase 1 — check the first 20 lines (store branding is normally at the
+                 top of every receipt).
+      Phase 2 — scan the full text if phase 1 finds nothing (some layouts,
+                 e.g. certain Pingo Doce receipts, print the store name at
+                 the bottom instead).  Lines are joined with a space so a
+                 store name split across two consecutive OCR lines still
+                 matches (e.g. "PINGO\nDOCE" → "PINGO DOCE").
 
     Args:
         ocr_text:  Full text string from OCR (images) or PDF extraction.
 
     Returns:
         The parser class to use (e.g. ContinenteParser), or None if no known
-        store identifier was found in the header.
+        store identifier was found in either phase.
     """
-    identifiers = STORE_IDENTIFIERS
-
-    # Only scan the header section of the receipt.
-    # WHY :20 — store name is always near the top; capping the scan avoids
-    # accidental matches on product names that happen to contain a store word.
-    header_lines = ocr_text.splitlines()[:20]
-    header_text = "\n".join(header_lines).upper()  # normalise case for matching
-
-    for identifier, parser_class in identifiers.items():
+    # ── Phase 1: header (first 20 lines) ─────────────────────────────────────
+    header_text = " ".join(ocr_text.splitlines()[:20]).upper()
+    for identifier, parser_class in STORE_IDENTIFIERS.items():
         if identifier in header_text:
-            logger.info("Detected store: %s", identifier)
+            logger.info("Detected store in header: %s", identifier)
+            return parser_class
+
+    # ── Phase 2: full text scan ───────────────────────────────────────────────
+    logger.warning(
+        "Could not detect store from receipt header — scanning full text."
+    )
+    full_text = " ".join(ocr_text.upper().splitlines())
+    for identifier, parser_class in STORE_IDENTIFIERS.items():
+        if identifier in full_text:
+            logger.info("Detected store via full scan: %s", identifier)
             return parser_class
 
     logger.warning("Could not detect store from receipt header.")
@@ -393,21 +403,27 @@ def parse_receipt(
             image_path=image_path,
             success=False,
             error="Could not identify store from receipt. Check OCR output.",
+            ocr_text=ocr_result.text,
         )
 
     parser: BaseParser = parser_class(ocr_result.text)
 
     # ------------------------------------------------------------------
     # Step 3: Parse date
+    # ValueError: no recognisable date pattern found in the OCR text — log a warning
+    #             and fall back to today's date so the receipt is not lost.
+    #             The warning will surface in the review table so the user can
+    #             verify or correct the date before confirming the DB write.
     # ------------------------------------------------------------------
     try:
         receipt_date = parser.parse_date()
-    except (NotImplementedError, ValueError) as exc:
-        return None, ProcessingResult(
-            image_path=image_path,
-            success=False,
-            store=parser.store,
-            error=f"Date parsing failed: {exc}",
+    except ValueError:
+        receipt_date = date.today()
+        logger.warning(
+            "[%s] No date found in receipt text — falling back to today (%s). "
+            "Verify the date in the review step before saving.",
+            parser.store,
+            receipt_date,
         )
 
     # ------------------------------------------------------------------
@@ -415,14 +431,6 @@ def parse_receipt(
     # ------------------------------------------------------------------
     try:
         purchases: list[ParsedItem] = parser.parse_items()
-    except NotImplementedError as exc:
-        return None, ProcessingResult(
-            image_path=image_path,
-            success=False,
-            store=parser.store,
-            receipt_date=receipt_date,
-            error=f"Item parsing not yet implemented: {exc}",
-        )
     except Exception as exc:
         return None, ProcessingResult(
             image_path=image_path,
@@ -430,6 +438,7 @@ def parse_receipt(
             store=parser.store,
             receipt_date=receipt_date,
             error=f"Item parsing failed unexpectedly: {exc}",
+            ocr_text=ocr_result.text,
         )
 
     if not purchases:
@@ -439,6 +448,7 @@ def parse_receipt(
             store=parser.store,
             receipt_date=receipt_date,
             error="Parser returned zero items. Check OCR output and parser logic.",
+            ocr_text=ocr_result.text,
         )
 
     # ------------------------------------------------------------------

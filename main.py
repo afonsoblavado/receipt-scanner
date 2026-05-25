@@ -128,6 +128,12 @@ def setup_logging() -> None:
     root_logger.addHandler(stream_handler)
     root_logger.addHandler(file_handler)
 
+    # Suppress DEBUG output from third-party libraries that produce no useful
+    # information for receipt processing.  pdfminer (used internally by
+    # pdfplumber) emits hundreds of low-level parser trace lines per PDF page.
+    # WARNING level still surfaces any genuine extraction problems.
+    logging.getLogger("pdfminer").setLevel(logging.WARNING)
+
 
 logger = logging.getLogger(__name__)
 
