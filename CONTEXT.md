@@ -177,12 +177,12 @@ Pipeline/consultancy table only. Stores raw OCR output and image metadata. Never
 |---|---|---|
 | id | INTEGER | PRIMARY KEY, AUTOINCREMENT |
 | store | TEXT | NOT NULL (lowercase: `'continente'` or `'pingo_doce'`) |
-| date | DATE | NOT NULL (extracted from receipt) |
+| purchased_at | DATETIME | NOT NULL (minute-precision datetime extracted from receipt) |
 | ocr_text | TEXT | NULL (fully-processed OCR string: deskewed + Vision + coordinate-reconstructed; NULL only for receipts scanned before this column was introduced) |
 | image_path | TEXT | NOT NULL (POSIX-format absolute path to original image file) |
 | created_at | TIMESTAMP | NOT NULL (timezone-aware UTC, auto-set on insert) |
 
-UNIQUE CONSTRAINT: `(image_path)` — prevents reprocessing the same receipt twice.
+UNIQUE CONSTRAINT: `(store, purchased_at)` — the only duplicate guard. See `database/repository.py` for reasoning on why `image_path` is intentionally **not** constrained.
 
 ### TABLE: products
 
@@ -217,7 +217,7 @@ The main analysis table. One row per individual item bought. Flat structure — 
 |---|---|---|
 | id | INTEGER | PRIMARY KEY, AUTOINCREMENT |
 | receipt_id | INTEGER | NOT NULL, FOREIGN KEY → receipts.id (CASCADE DELETE) |
-| date | DATE | NOT NULL (copied from receipt) |
+| purchased_at | DATETIME | NOT NULL (minute-precision datetime, copied from receipt) |
 | store | TEXT | NOT NULL (lowercase) |
 | raw_name | TEXT | NOT NULL (uppercase, exactly as cleaned by the parser) |
 | pretty_name | TEXT | NULL (copied from products by `propagate_product_enrichment()`) |
@@ -343,7 +343,7 @@ Deskewing runs on the raw image bytes before sending to the Vision API. This is 
 
 **Key architectural decision — `ParsedItem` as parser output:**
 
-Parsers return `list[ParsedItem]`, not `list[PurchaseCreate]`. `PurchaseCreate` requires `receipt_id` (DB-generated) and `date`/`store` (receipt-level context the parser cannot know). `ParsedItem` carries only what the parser genuinely knows: `raw_name`, `total_price`, `weight`, `price_unit`, and `warnings` (structured concerns for the review step). The repository assembles `PurchaseCreate` objects internally after the receipt row is saved and its id is available. This keeps the parser contract honest and `PurchaseCreate` validation strict.
+Parsers return `list[ParsedItem]`, not `list[PurchaseCreate]`. `PurchaseCreate` requires `receipt_id` (DB-generated) and `purchased_at`/`store` (receipt-level context the parser cannot know). `ParsedItem` carries only what the parser genuinely knows: `raw_name`, `total_price`, `weight`, `price_unit`, and `warnings` (structured concerns for the review step). The repository assembles `PurchaseCreate` objects internally after the receipt row is saved and its id is available. This keeps the parser contract honest and `PurchaseCreate` validation strict.
 
 ---
 
@@ -503,7 +503,7 @@ Fields (all have documented valid ranges in the source):
 
 Seven Pydantic models:
 
-**`ParsedItem`** — Intermediate type produced by parsers and consumed by the repository and review step. Contains only item-level facts: `raw_name`, `total_price`, `weight`, `price_unit`, `weight_from_name`, `warnings`, `discount`. No `receipt_id`, `date`, or `store`. This is the parser-to-repository contract.
+**`ParsedItem`** — Intermediate type produced by parsers and consumed by the repository and review step. Contains only item-level facts: `raw_name`, `total_price`, `weight`, `price_unit`, `weight_from_name`, `warnings`, `discount`. No `receipt_id`, `purchased_at`, or `store`. This is the parser-to-repository contract.
 
 `discount: float = 0.0` — per-unit discount in euros (non-negative). Zero is the natural "no discount" state. For Continente items, `total_price` has already been gross-upped to the shelf price; for Pingo Doce items, `total_price` is the printed gross price. In both cases the net charged amount = `total_price − discount`.
 
@@ -527,7 +527,7 @@ SQLAlchemy 2.0 engine using `Mapped[]` / `mapped_column()` syntax. Engine create
 
 Three ORM models: `Receipt`, `Product`, `Purchase`.
 
-- **`Receipt`:** `UniqueConstraint("image_path")` — prevents duplicate receipt processing. `cascade="all, delete-orphan"` on purchases relationship. `ocr_text: Mapped[str | None]` (nullable — see DB schema section for migration note).
+- **`Receipt`:** `cascade="all, delete-orphan"` on purchases relationship. `ocr_text: Mapped[str | None]` (nullable — see DB schema section for migration note). No UNIQUE constraint on `image_path` — see `database/repository.py` for the reasoning.
 - **`Product`:** `UniqueConstraint("raw_name", "store")`.
 - **`Purchase`:** `ForeignKey("receipts.id", ondelete="CASCADE")`. Relationship back to `Receipt`. `discount: Mapped[float]` — `NOT NULL DEFAULT 0.0`; added 2026-05 (migration: `ALTER TABLE purchases ADD COLUMN discount REAL NOT NULL DEFAULT 0.0;`).
 
@@ -541,11 +541,13 @@ No `get_session()` in this file — session lifecycle is owned entirely by `repo
 
 All database operations live here. No other file touches the database directly.
 
-**`DuplicateReceiptError`** — domain exception raised when `image_path` already exists. Callers handle this explicitly without needing to know about `IntegrityError`.
+**`DuplicateReceiptError`** — domain exception raised when a receipt with the same `(store, purchased_at)` already exists. Callers handle this explicitly without needing to know about underlying DB exceptions.
 
 **`get_session()`** — `@contextmanager`. Commits on success, rolls back on exception, always closes. Private to this module.
 
-**`save_receipt_with_items(receipt: ReceiptCreate, items: list[ParsedItem]) → tuple[int, int]`** — the only public write entry point. Single atomic transaction: duplicate guard → insert receipt (flush for id) → for each `ParsedItem`, get-or-create product, assemble `PurchaseCreate` (including `discount=item.discount`), build ORM row → bulk insert all purchases → commit. Returns `(receipt_id, purchases_saved)`. At insert time, `products.weight` is auto-populated if `item.weight_from_name=True` and the product's weight is currently `NULL` (weight embedded in product name, e.g. `400G` → canonical package weight). All other enrichment fields remain the exclusive responsibility of `propagate_product_enrichment()`.
+**`save_receipt_with_items(receipt: ReceiptCreate, items: list[ParsedItem]) → tuple[int, int]`** — the only public write entry point. Single atomic transaction: `(store, purchased_at)` duplicate guard → insert receipt (flush for id) → for each `ParsedItem`, get-or-create product, assemble `PurchaseCreate` (including `discount=item.discount`), build ORM row → bulk insert all purchases → commit. Returns `(receipt_id, purchases_saved)`. At insert time, `products.weight` is auto-populated if `item.weight_from_name=True` and the product's weight is currently `NULL` (weight embedded in product name, e.g. `400G` → canonical package weight). All other enrichment fields remain the exclusive responsibility of `propagate_product_enrichment()`.
+
+**⚠ WHY `image_path` IS NOT USED AS A DUPLICATE GUARD:** Filenames are not reliable receipt identifiers. The same filename (e.g. `receipt.jpg`) can legitimately refer to completely different receipts taken at different points in time — a user clearing their camera roll and photographing a new receipt would reuse the name. Using `image_path` as a uniqueness constraint would silently block valid new receipts that happen to share a name with an older one. The `(store, purchased_at)` pair is the semantically meaningful identifier: two receipts from the same store at the same minute are almost certainly the same physical receipt. `image_path` is stored solely for reprocessing purposes and carries no uniqueness guarantee.
 
 **`_get_or_create_product(session, raw_name, store) → Product`** — private helper. Accepts the active session (no nested sessions, no `DetachedInstanceError`). Inserts bare product row on first encounter.
 
@@ -651,7 +653,7 @@ Abstract base class. `store: str = ""` class attribute. `__init__` takes `ocr_te
 
 **Abstract methods** (subclasses must implement):
 - `parse_items() → list[ParsedItem]`
-- `parse_date() → date`
+- `parse_datetime() → datetime`
 - `parse_total() → Optional[float]` — extract the receipt grand total (the final amount charged to the customer, e.g. from `"TOTAL A PAGAR"` line). Returns the value as a float, or `None` if the total line cannot be found or parsed. Made abstract (not a base-class default) so every store parser explicitly addresses total extraction — a `None` return is a valid, intentional signal rather than a silent omission.
 
 **Shared regex constants** (class-level; inherited by all subclasses):
@@ -660,7 +662,11 @@ Abstract base class. `store: str = ""` class attribute. `__init__` takes `ocr_te
 
 - **`_RE_QTY_LINE_SHORT`** — matches the short 2-field quantity block `qty X unit_price` (without a trailing total). Also identical across both current store parsers. Shared here for the same divergence-prevention reason. Store-specific `_RE_QTY_LINE_FULL` variants remain in each subclass because their anchoring strategies differ (Continente uses a `^` anchor; Pingo Doce does not, to support inline search).
 
+- **`_RE_DATETIME`** — matches datetime patterns found on Portuguese supermarket receipts. Four variants: `DD/MM/YYYY HH:MM[:SS]` (Continente and Pingo Doce POS receipts), `YYYY-MM-DD HH:MM[:SS]` (ISO format from Vision coordinate reconstruction), `DD/MM/YYYY` (date only), `YYYY-MM-DD` (date only). Named groups (`dmy`, `dmy_time`, `iso`, `iso_time`) allow `_parse_datetime_from_lines()` to select the correct format without a second regex pass.
+
 **Shared utility methods** (concrete; subclasses inherit):
+
+- **`_parse_datetime_from_lines() → datetime | None`** — concrete method shared by all parsers. Scans all OCR lines and returns the first datetime found using `_RE_DATETIME`. Handles all four input variants (DD/MM/YYYY or ISO, with or without HH:MM). When a time component is present, only HH:MM is kept (seconds discarded — minute-level granularity is sufficient for duplicate detection). Returns `None` if no pattern matches. Called by every store parser's `parse_datetime()` implementation.
 
 - **`_distribute_discount(items, total_discount, gross_up=False) → list[ParsedItem]`** — distributes a receipt-level discount evenly across a list of `ParsedItem` objects (one item or multiple rows from a bundle). `per_row = round_half_up(total_discount / len(items), decimals=2)`. When `gross_up=False` (Pingo Doce): only `discount` is set; `total_price` is unchanged. When `gross_up=True` (Continente): `total_price += per_row` (shelf price restored), `price_unit` recomputed if weight is present, `discount = per_row`. Returns a new list of `ParsedItem` copies (does not mutate the originals).
 
@@ -715,14 +721,14 @@ Inherits `BaseParser`. `store = "continente"`.
 
 The short form of Pattern 1 (`5 X 0,20` with total on a third line) is also handled. Pattern 1 vs Pattern 2 is distinguished by the presence of a comma in the `qty_or_weight` field — a comma signals a Portuguese decimal number (weight in kg).
 
-**Date format:** `DD/MM/YYYY` pattern searched across all lines (appears on the `"Nro:FS ..."` invoice line).
+**Datetime format:** `DD/MM/YYYY HH:MM` on the `"Nro:FS ..."` / `"Nro:FR ..."` invoice line, or ISO `YYYY-MM-DD HH:MM` from Vision reconstruction. `parse_datetime()` delegates to `BaseParser._parse_datetime_from_lines()`. Raises `ValueError` if no pattern is found.
 
 **Private helpers:**
 - `_find_items_section() → tuple[int|None, int|None]`
 - `_should_skip_line(line) → bool`
 - `_parse_with_qty_line(name_raw, qty_match, total_override) → list[ParsedItem] | None`
 - `_parse_single_line_item(name_raw) → list[ParsedItem] | None`
-- `_peek_discount_line(section_lines, idx) → tuple[float|None, int]` — checks whether `section_lines[idx]` is any Continente discount line and returns `(amount, lines_consumed)`. Three formats are handled in priority order:
+- `_peek_discount_line(section_lines, idx) → tuple[float|None, int]`
   1. `Desconto/Poupanca <amount>` (online invoice PDF) — amount always inline; checked first
   2. `DESCONTO DIRETO [amount]` (physical receipt) — inline amount or next-line fallback
   3. `POUPANCA [amount]` (physical receipt) — same two-layout strategy
@@ -738,7 +744,6 @@ The short form of Pattern 1 (`5 X 0,20` with total on a third line) is also hand
 - `_RE_VAT_PREFIX` — matches `(A)`, `(B)`, `(C)`, `<C>` prefixes
 - `_RE_QTY_LINE_FULL` — full 3-field qty/price line: `qty X unit total`; uses `^` anchor because Continente always places the qty block on its own dedicated line, never inline with the product name
 - `_RE_NxWG_IN_NAME` — `NxWG` embedded qty+weight token (`4X160G`, `3*90G`); uses `\b` word boundaries (Continente weight tokens are always cleanly delimited)
-- `_RE_DATE` — `DD/MM/YYYY`
 - `_RE_SKIP_LINE` — currently a no-op (`^$`); POUPANCA and DESCONTO DIRETO were removed from this skip list and are now handled by `_peek_discount_line()`
 - `_RE_DESCONTO_DIRETO` — matches `DESCONTO DIRETO` with optional inline amount (physical receipts)
 - `_RE_POUPANCA` — matches `POUPAN[CÇ]A` with optional inline amount; handles both cedilla spellings (physical receipts)
@@ -783,7 +788,7 @@ Inherits `BaseParser`. `store = "pingo_doce"`.
 
 Both comma (`1,29`) and period (`1.29`) decimal separators are accepted in price positions (OCR misread tolerance).
 
-**Date format:** `DD/MM/YYYY` or `YYYY-MM-DD` — both patterns are scanned across all lines. `DD/MM/YYYY` appears on most printed receipt layouts (the `"Registo Produtor:"` header line). `YYYY-MM-DD` (ISO format) can appear in the POS terminal footer line (e.g. `"051050 2026-03-22 13:00 0762 ..."`). Vision's coordinate reconstruction occasionally surfaces this ISO date when the header date is absent or over-merged. Both formats are accepted without preference; the first match wins.
+**Datetime format:** `DD/MM/YYYY HH:MM` on most printed layouts (the `"Registo Produtor:"` header line) or `YYYY-MM-DD HH:MM` ISO format from Vision coordinate reconstruction (POS terminal footer line). `parse_datetime()` delegates to `BaseParser._parse_datetime_from_lines()`. Raises `ValueError` if no pattern is found.
 
 **Private helpers:**
 - `_find_items_section() → tuple[int|None, int|None]`
@@ -803,7 +808,6 @@ Both comma (`1,29`) and period (`1.29`) decimal separators are accepted in price
 - `_RE_QTY_LINE_FULL` — anchored to end of string (`$`); used as both `.search()` (inline) and `.match()` (standalone); no leading `^` anchor because the qty block can appear inline after the product name
 - `_RE_NxWG_IN_NAME` — modified NxWG regex without trailing `\b` and with `(?<!\d)` leading boundary (needed because brand suffixes are glued to weight tokens: e.g. `4X170GPD`)
 - `_RE_NU_IN_NAME` — `NU` unit-count token (`10U`, `6U`)
-- `_RE_DATE` — named-group alternation: `(?P<dmy>\d{2}/\d{2}/\d{4})|(?P<iso>\d{4}-\d{2}-\d{2})` — matches either `DD/MM/YYYY` or `YYYY-MM-DD`
 - `_RE_TOTAL_A_PAGAR` — `^TOTAL\s+A\s+PAGAR\b` (case-insensitive). Targets only the final charged amount (not the pre-discount `TOTAL` or `TOTAL POUPANÇA` lines also present in the Resumo section).
 - `_RE_POUPANCA_IMEDIATA` — `^Poupan[çc]a\s+Imediata` (case-insensitive + Unicode). Matches both cedilla spellings.
 - `_RE_POUPANCA_AMOUNT` — `\(\s*(?P<amount>[\d,\.]+)\s*\)$`. Matches a parenthesised amount at the end of a line. No `^` anchor — uses `.search()` so it finds the amount inline on the Poupança header line. `$` anchor prevents matching trailing content.
@@ -881,15 +885,15 @@ Returns `True` if review should be bypassed. When `True`, `review_receipt()` log
 
 **`STORE_IDENTIFIERS: dict[str, type[BaseParser]]`** — maps OCR header strings to parser classes. Currently: `"CONTINENTE"` → `ContinenteParser`, `"PINGO DOCE"` → `PingoDoceParser`. Adding a new store: one entry here + one new parser class; nothing else changes (open/closed principle).
 
-**`ProcessingResult`** — `@dataclass`. Fields: `image_path`, `success`, `purchases_saved`, `error`, `store`, `receipt_date`, `skipped`, `duplicate`, `ocr_text`.
+**`ProcessingResult`** — `@dataclass`. Fields: `image_path`, `success`, `purchases_saved`, `error`, `store`, `purchased_at`, `skipped`, `duplicate`, `ocr_text`.
 
 - `skipped=True` — user aborted during the interactive review step. Distinct from `success=False` (genuine pipeline failure). Summary symbol: `◉`.
-- `duplicate=True` — receipt was not saved because an identical `image_path` already exists in the database. Not an error; the data is already there. Distinct from both `success=True` and a genuine failure so the summary does not misrepresent accidental re-runs as batch errors. Summary symbol: `⟳`.
+- `duplicate=True` — receipt was not saved because the same `(store, purchased_at)` already exists in the database. Not an error; the data is already there. Distinct from both `success=True` and a genuine failure so the summary does not misrepresent accidental re-runs as batch errors. Summary symbol: `⟳`.
 - `ocr_text: Optional[str] = None` — populated on all failure paths that occur **after** OCR has already succeeded (store not detected, date parse failure, item parse failure, zero items), so callers can inspect the extracted text when diagnosing mid-pipeline errors.
 
 **WHY BOOL FLAGS INSTEAD OF A STATUS ENUM:** In V2 `ProcessingResult` becomes a FastAPI response body. At that point, replacing the bool flags with a `ProcessingStatus` enum (`SAVED / SKIPPED / DUPLICATE / FAILED`) is the right move. For now, the bool-flag pattern is consistent with the existing codebase and avoids a breaking change before V2 sets the API contract.
 
-**`ParsedReceipt`** — `@dataclass`. Intermediate container produced by `parse_receipt()` and consumed by the review step and `commit_receipt()`. Fields: `image_path`, `store`, `receipt_date`, `receipt_create`, `items`, `receipt_total`. Computed properties:
+**`ParsedReceipt`** — `@dataclass`. Intermediate container produced by `parse_receipt()` and consumed by the review step and `commit_receipt()`. Fields: `image_path`, `store`, `purchased_at`, `receipt_create`, `items`, `receipt_total`. Computed properties:
 - `computed_total` — `round(sum(item.total_price for item in items), 2)`. Sum of gross/shelf prices (pre-discount). Useful for full-price analytics; NOT suitable for comparing against the receipt's `TOTAL A PAGAR` because that is post-discount.
 - `effective_total` — `round(sum(item.total_price - item.discount for item in items), 2)`. Net amount actually charged. Used by `total_match_status` and displayed in the review table summary.
 - `total_match_status → True | False | None` — `True` when `|effective_total − receipt_total| ≤ 0.02€`, `False` when the gap is larger, `None` when `receipt_total` is `None`. Uses `effective_total` (not `computed_total`) because `TOTAL A PAGAR` is the post-discount amount. The ±0.02€ tolerance absorbs harmless rounding from NxWG/NU per-unit splits without masking real mis-parses (≥10₢ gap).
@@ -902,7 +906,7 @@ Returns `True` if review should be bypassed. When `True`, `review_receipt()` log
 **`parse_receipt(image_path) → tuple[ParsedReceipt | None, ProcessingResult | None]`** — first half of the two-step pipeline. Never raises; all failures returned as `ProcessingResult(success=False)`. Steps:
 1. **Extraction** — branches on file extension: `.pdf` → `extract_text_from_pdf()` (pdfplumber); everything else → `extract_text_from_image()` (Vision API + deskew + layout reconstruction). Both paths return `OcrResult`.
 2. Store detection → parser class
-3. Date parsing → `receipt_date`. `ValueError` (no recognisable date pattern in the OCR text) logs a WARNING and falls back to `date.today()` so the receipt is not discarded — the warning surfaces in the review table for the user to verify before confirming. `parse_date()` and `parse_items()` are `@abstractmethod` so a parser subclass that omits either cannot be instantiated at all — no `NotImplementedError` guard is needed.
+3. Datetime parsing → `purchased_at`. `ValueError` (no recognisable datetime pattern in the OCR text) logs a WARNING and falls back to `datetime.now().replace(second=0, microsecond=0)` so the receipt is not discarded — the warning surfaces in the review table for the user to verify before confirming. `parse_datetime()` and `parse_items()` are `@abstractmethod` so a parser subclass that omits either cannot be instantiated at all — no `NotImplementedError` guard is needed.
 4. Item parsing → `list[ParsedItem]`
 5. Grand total extraction via `parse_total()` → `receipt_total` (non-fatal; `None` on failure)
 6. Assemble `ReceiptCreate` and `ParsedReceipt`
@@ -911,7 +915,7 @@ Returns `(ParsedReceipt, None)` on success or `(None, ProcessingResult(success=F
 
 **`commit_receipt(parsed: ParsedReceipt) → ProcessingResult`** — second half of the pipeline. Calls `save_receipt_with_items()` in a single atomic transaction. Never raises. Returns:
 - `ProcessingResult(success=True)` with `purchases_saved` count on success.
-- `ProcessingResult(success=False, duplicate=True)` when the receipt's `image_path` already exists in the database (logged at INFO, not WARNING — not an error).
+- `ProcessingResult(success=False, duplicate=True)` when the same `(store, purchased_at)` already exists in the database (logged at INFO, not WARNING — not an error).
 - `ProcessingResult(success=False)` with `error` message on any other DB failure.
 
 **`process_receipt(image_path) → ProcessingResult`** — thin backward-compatible wrapper: calls `parse_receipt()` then `commit_receipt()` with no review step. Kept so external callers and tests that import this function do not need to change.
@@ -944,11 +948,11 @@ Imports: `init_db`, `get_all_purchases`, `propagate_product_enrichment`, `parse_
 90 tests across 5 classes. All passing. Run with: `pytest tests/test_parsers.py -v`
 
 **Test strategy:**
-- Store-specific parsers tested exclusively through their two public methods (`parse_date()`, `parse_items()`). Private helpers not called directly — covered implicitly.
+- Store-specific parsers tested exclusively through their two public methods (`parse_datetime()`, `parse_items()`). Private helpers not called directly — covered implicitly.
 - `BaseParser` utility methods tested in isolation so failures point clearly at `base_parser.py`.
 - Expected values derived by running real parsers against real OCR output and recording actual output — not derived by hand.
 
-**`_MinimalParser`** — minimal concrete subclass of `BaseParser` defined inside the test file. Used solely to exercise shared utility methods. Implements all three abstract methods (`parse_items()`, `parse_date()`, `parse_total()`) as stubs that return empty/None. Lets `BaseParser` tests remain independent of any store-specific parser.
+**`_MinimalParser`** — minimal concrete subclass of `BaseParser` defined inside the test file. Used solely to exercise shared utility methods. Implements all three abstract methods (`parse_items()`, `parse_datetime()`, `parse_total()`) as stubs that return empty/None. Lets `BaseParser` tests remain independent of any store-specific parser.
 
 **Fixture helpers:**
 - `_read_fixture(filename)` — reads from `tests/fixtures/`
@@ -957,9 +961,9 @@ Imports: `init_db`, `get_all_purchases`, `propagate_product_enrichment`, `parse_
 
 **`TestBaseParserUtilities`** (29 tests): `normalise_price` (5), `normalise_weight` (6), `round_half_up` (4), `compute_price_unit` (3, includes Decimal vs float precision proof), `extract_weight_from_name` (4), `_strip_weight_from_name` (3), `clean_product_name` (4).
 
-**`TestContinenteParser`** (18 tests): Date extraction (2), item count (1), Pattern 3 NxWG with `*` separator (5), single unit inline price+weight (2), single unit price on next line (1), single unit no weight + POUPANCA gross_up (`total_price` = printed + discount, `discount` field set) (1), POUPANCA not in output as ParsedItem (1), category header skip (1), Pattern 2 full form (1), Pattern 2 short form + third-line total (1), uppercase guarantee (1), empty section → `[]` (1).
+**`TestContinenteParser`** (18 tests): Datetime extraction (2), item count (1), Pattern 3 NxWG with `*` separator (5), single unit inline price+weight (2), single unit price on next line (1), single unit no weight + POUPANCA gross_up (`total_price` = printed + discount, `discount` field set) (1), POUPANCA not in output as ParsedItem (1), category header skip (1), Pattern 2 full form (1), Pattern 2 short form + third-line total (1), uppercase guarantee (1), empty section → `[]` (1).
 
-**`TestPingoDoceParser`** (22 tests): Date extraction — `DD/MM/YYYY` (1) + `YYYY-MM-DD` ISO format (1) + no-date ValueError (1), item count (1), Format B inline price+weight (1), Format B no weight (1), Format B weight glued to brand code (1), Format C NU token (3), Format A inline qty block (1), Format D short qty + third-line total (1), Format C no weight (1), NxWG no trailing boundary (2), Format C weight in name (1), NU × integer qty (2), Poupança Imediata not in output as ParsedItem (1), category skip (1), uppercase guarantee (1), empty section → `[]` (1).
+**`TestPingoDoceParser`** (23 tests): Datetime extraction — `DD/MM/YYYY HH:MM` (1) + `YYYY-MM-DD HH:MM` ISO format with time (1) + `YYYY-MM-DD` ISO format date-only defaults to 00:00 (1) + no-date ValueError (1), item count (1), Format B inline price+weight (1), Format B no weight (1), Format B weight glued to brand code (1), Format C NU token (3), Format A inline qty block (1), Format D short qty + third-line total (1), Format C no weight (1), NxWG no trailing boundary (2), Format C weight in name (1), NU × integer qty (2), Poupança Imediata not in output as ParsedItem (1), category skip (1), uppercase guarantee (1), empty section → `[]` (1).
 
 **`TestContinenteColumnLayout`** (6 tests): Tests the post-reconstruction text produced for a two-column Continente receipt. Uses `continente_column_layout.txt` fixture — a receipt where right-column prices have been correctly placed on the same line as their quantity expressions (as reconstruction produces). Covers: item count (1), price on same line as qty (1), weighted item with price_unit (1), DESCONTO DIRETO consumed as discount look-ahead for MANGA (gross_up=True: `total_price = 2,21 + 0,45 = 2,66`, `discount = 0,45`) (1), full `parse_items()` list (1), date extraction (1).
 
@@ -1005,7 +1009,7 @@ Imports: `init_db`, `get_all_purchases`, `propagate_product_enrichment`, `parse_
 
 **Test helpers (module-level):**
 - `_make_item(raw_name, total_price, warnings)` — minimal `ParsedItem` factory.
-- `_make_receipt(items, receipt_total, store)` — minimal `ParsedReceipt` factory using a fixed fake path and date.
+- `_make_receipt(items, receipt_total, store)` — minimal `ParsedReceipt` factory using a fixed fake path (`test_receipt.jpg`) and purchased_at `datetime(2026, 3, 26, 19, 39)`.
 
 **`TestParsedReceiptComputedTotal`** (6 tests): Single item, multiple items summed correctly, empty list → `0.0`, floating-point accumulation rounded correctly (`0.1 + 0.2 → 0.30`), result rounded to 2 d.p., 10-item basket sum.
 
@@ -1079,7 +1083,7 @@ Imports `ContinenteParser` aliased as `ContinenteInvoiceOnlineParser` — a deli
 
 **Test strategy:** parser tested exclusively through its public interface. Expected values derived by manually tracing the parser logic against the fixture — NOT by recording live output. Fixture represents pdfplumber-extracted text from a real Continente "Fatura Recibo" PDF (order 10/05/2026, 17 receipt lines → 43 purchase rows).
 
-**`TestContinenteInvoiceOnlineParserDate`** (2 tests): `parse_date()` returns `date(2026, 5, 10)` from the `Nro:FR ...` header line; raises `ValueError` when no date is present.
+**`TestContinenteInvoiceOnlineParserDate`** (2 tests): `parse_datetime()` returns `datetime(2026, 5, 10, 18, 49)` from the `Nro:FR ...` header line; raises `ValueError` when no date is present.
 
 **`TestContinenteInvoiceOnlineParserTotal`** (2 tests): `parse_total()` returns `54.93` from `TOTAL A PAGAR 54,93`; returns `None` when total line is absent.
 

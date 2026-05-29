@@ -82,7 +82,7 @@ DATE FORMAT:
 
 import re
 import logging
-from datetime import date, datetime
+from datetime import datetime
 from typing import Optional
 
 from parsers.base_parser import BaseParser
@@ -177,16 +177,6 @@ class PingoDoceParser(BaseParser):
         r"\(\s*(?P<amount>[\d,\.]+)\s*\)$"
     )
 
-    # Date pattern — two formats observed across receipts and OCR outputs:
-    #   DD/MM/YYYY  e.g. "28/03/2026"  (printed on most receipt layouts)
-    #   YYYY-MM-DD  e.g. "2026-03-22"  (ISO format; produced by Vision's
-    #               coordinate reconstruction on some receipt images)
-    # Each alternative is a named group so parse_date() knows which strptime
-    # format string to apply without a second regex pass.
-    _RE_DATE = re.compile(
-        r"\b(?P<dmy>\d{2}/\d{2}/\d{4})|(?P<iso>\d{4}-\d{2}-\d{2})\b"
-    )
-
     # Matches a 'Total' line in the Resumo section.
     # Two observed variants: "Total   34,72" and "TOTAL   34,72".
     # Anchored to the start of the stripped line via .match() so that
@@ -205,35 +195,30 @@ class PingoDoceParser(BaseParser):
     # Public interface (required by BaseParser ABC)
     # ------------------------------------------------------------------
 
-    def parse_date(self) -> date:
+    def parse_datetime(self) -> datetime:
         """
-        Extract the purchase date from the Pingo Doce receipt text.
+        Extract the purchase datetime from the Pingo Doce receipt text.
 
-        Two date formats are recognised:
-            DD/MM/YYYY  — printed on most receipt layouts
-                          e.g. "C. Social: 33.808.115 EUR / Registo Produtor: 28/03/2026 20:12"
-            YYYY-MM-DD  — ISO format produced by Vision's coordinate reconstruction
-                          on some receipt images  e.g. "2026-03-22"
+        Two formats are recognised, both with optional HH:MM:
+            DD/MM/YYYY HH:MM  — e.g. "28/03/2026 20:12"
+            YYYY-MM-DD HH:MM  — ISO format sometimes produced by Vision reconstruction
 
-        We scan all lines for the first match of either format.
+        Delegates to BaseParser._parse_datetime_from_lines() which handles
+        all known format variants.
 
         Returns:
-            A datetime.date object representing the purchase date.
+            A datetime object at minute precision (seconds = 0).
 
         Raises:
-            ValueError: If no date pattern is found anywhere in the text.
+            ValueError: If no datetime pattern is found anywhere in the text.
         """
-        for line in self.lines:
-            m = self._RE_DATE.search(line)
-            if m:
-                if m.group("dmy"):
-                    return datetime.strptime(m.group("dmy"), "%d/%m/%Y").date()
-                return datetime.strptime(m.group("iso"), "%Y-%m-%d").date()
-
-        raise ValueError(
-            f"[{self.store}] No date found in receipt text. "
-            "Expected DD/MM/YYYY or YYYY-MM-DD somewhere in the text."
-        )
+        result = self._parse_datetime_from_lines()
+        if result is None:
+            raise ValueError(
+                f"[{self.store}] No datetime found in receipt text. "
+                "Expected DD/MM/YYYY HH:MM or YYYY-MM-DD HH:MM somewhere in the text."
+            )
+        return result
 
     def parse_total(self) -> Optional[float]:
         """

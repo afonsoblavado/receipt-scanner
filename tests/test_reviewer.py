@@ -25,7 +25,7 @@ TEST STRATEGY:
 """
 
 import sys
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -70,10 +70,10 @@ def _make_receipt(
     return ParsedReceipt(
         image_path=Path("test_receipt.jpg"),
         store=store,
-        receipt_date=date(2026, 3, 26),
+        purchased_at=datetime(2026, 3, 26, 19, 39),
         receipt_create=ReceiptCreate(
             store=store,
-            date=date(2026, 3, 26),
+            purchased_at=datetime(2026, 3, 26, 19, 39),
             image_path="test_receipt.jpg",
             ocr_text=None,
         ),

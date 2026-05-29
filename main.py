@@ -287,7 +287,7 @@ def handle_processing(inputs: list[str], no_review: bool = False) -> None:
                 image_path=image_path,
                 success=False,
                 store=parsed.store,
-                receipt_date=parsed.receipt_date,
+                purchased_at=parsed.purchased_at,
                 skipped=True,
                 error="Aborted by user during review",
             ))
@@ -431,14 +431,14 @@ def _print_processing_summary(results: list[ProcessingResult]) -> None:
             print(
                 f"  ✓  {filename:<30}  "
                 f"{r.store:<12}  "
-                f"{str(r.receipt_date):<12}  "
+                f"{r.purchased_at.strftime('%Y-%m-%d %H:%M') if r.purchased_at else '':<16}  "
                 f"{r.purchases_saved} items"
             )
         elif r.duplicate:
             # Show store and date so the user can confirm which previous entry
             # this file corresponds to without opening the database.
             store_str = r.store or ""
-            date_str  = str(r.receipt_date) if r.receipt_date else ""
+            date_str  = r.purchased_at.strftime('%Y-%m-%d %H:%M') if r.purchased_at else ""
             print(
                 f"  \u27f3  {filename:<30}  "
                 f"{store_str:<12}  "

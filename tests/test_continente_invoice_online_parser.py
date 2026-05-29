@@ -5,7 +5,7 @@ Unit tests for ContinenteInvoiceOnlineParser.
 
 ─── TEST STRATEGY ────────────────────────────────────────────────────────────
 
-The parser is tested exclusively through its public interface: parse_date(),
+The parser is tested exclusively through its public interface: parse_datetime(),
 parse_total(), and parse_items(). Private helpers (_peek_discount_line, etc.)
 are not called directly — their behaviour is fully covered by the items tests,
 which is the same strategy used for ContinenteParser in test_parsers.py.
@@ -30,7 +30,7 @@ Each fixture value is documented inline so future readers can verify it
 against the invoice without re-running the parser.
 """
 
-from datetime import date
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -62,19 +62,19 @@ def invoice_text() -> str:
 # ---------------------------------------------------------------------------
 
 class TestContinenteInvoiceOnlineParserDate:
-    """parse_date() must find DD/MM/YYYY on the 'Nro:FR ...' invoice header line."""
+    """parse_datetime() must find DD/MM/YYYY HH:MM on the 'Nro:FR ...' invoice header line."""
 
-    def test_parse_date_correct(self, invoice_text):
+    def test_parse_datetime_correct(self, invoice_text):
         # The fixture header contains: "Nro:FR AAB897/110208 10/05/2026 18:49"
-        # Expected: 10 May 2026.
+        # Expected: 10 May 2026 at 18:49.
         parser = ContinenteInvoiceOnlineParser(invoice_text)
-        assert parser.parse_date() == date(2026, 5, 10)
+        assert parser.parse_datetime() == datetime(2026, 5, 10, 18, 49)
 
-    def test_parse_date_raises_on_missing(self):
+    def test_parse_datetime_raises_on_missing(self):
         # A text with no date must raise ValueError, not return None.
         parser = ContinenteInvoiceOnlineParser("MODELO CONTINENTE HIPERMERCADOS\nIVA DESCRICAO\nTOTAL A PAGAR")
         with pytest.raises(ValueError):
-            parser.parse_date()
+            parser.parse_datetime()
 
 
 # ---------------------------------------------------------------------------

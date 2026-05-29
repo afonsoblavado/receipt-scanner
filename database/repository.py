@@ -75,7 +75,6 @@ import logging
 from contextlib import contextmanager
 from decimal import Decimal, ROUND_HALF_UP
 
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from database.db import SessionLocal, Receipt, Product, Purchase
@@ -93,7 +92,7 @@ logger = logging.getLogger(__name__)
 # ──────────────────────────────────────────────────────────────────────────────
 
 class DuplicateReceiptError(Exception):
-    """Raised when attempting to save a receipt whose image_path already exists."""
+    """Raised when attempting to save a receipt that already exists (same store + datetime)."""
     pass
 
 
@@ -154,8 +153,8 @@ def save_receipt_with_items(
     receipt rows on partial failure (a real bug in the previous design).
 
     Pipeline performed inside one session:
-        1. Reject the write early if a receipt with the same image_path
-           already exists (idempotency guard for re-runs).
+        1. Reject the write early if a receipt with the same
+           (store, purchased_at) already exists.
         2. Insert the receipt; flush() to obtain its auto-generated id.
         3. For each ParsedItem:
              a. get-or-create the matching Product row (bare entry, no
@@ -191,7 +190,7 @@ def save_receipt_with_items(
     Raises
     ------
     DuplicateReceiptError
-        If a receipt with the same image_path already exists in the database.
+        If a receipt with the same (store, purchased_at) already exists.
     ValueError
         Propagated from PurchaseCreate validators if any ParsedItem
         violates the persistence contract (e.g. non-positive total_price).
@@ -199,42 +198,41 @@ def save_receipt_with_items(
     with get_session() as session:
 
         # ----------------------------------------------------------------
-        # Idempotency guard: refuse to insert a duplicate receipt.
-        # The DB-level UniqueConstraint on receipts.image_path is the
-        # ultimate safety net; this explicit check produces a clearer
-        # error message than catching IntegrityError after the fact.
+        # Duplicate guard: same store + same datetime.
+        # Catches the case where the same receipt was submitted twice.
+        # The check is intentionally conditional so a receipt without
+        # a parsed datetime (edge case: OCR produced no date pattern at all
+        # and the fallback datetime.now() was used) still passes through
+        # rather than being silently blocked by a spurious collision.
         # ----------------------------------------------------------------
-        existing = (
-            session.query(Receipt)
-            .filter(Receipt.image_path == receipt.image_path)
-            .first()
-        )
-        if existing is not None:
-            raise DuplicateReceiptError(
-                f"Receipt for image '{receipt.image_path}' already exists "
-                f"(id={existing.id}, date={existing.date}). "
-                f"Delete it first if you want to reprocess."
+        if receipt.purchased_at is not None:
+            existing_dt = (
+                session.query(Receipt)
+                .filter(
+                    Receipt.store == receipt.store,
+                    Receipt.purchased_at == receipt.purchased_at,
+                )
+                .first()
             )
+            if existing_dt is not None:
+                raise DuplicateReceiptError(
+                    f"A receipt for store '{receipt.store}' at "
+                    f"{receipt.purchased_at.strftime('%Y-%m-%d %H:%M')} already exists "
+                    f"(id={existing_dt.id}, image_path='{existing_dt.image_path}'). "
+                    f"This may be the same receipt submitted under a different filename. "
+                    f"Delete it first if you want to reprocess."
+                )
 
         # ----------------------------------------------------------------
         # 1. Insert the receipt and flush to obtain its id.
         # ----------------------------------------------------------------
-        try:
-            receipt_row = Receipt(**receipt.model_dump())
-            session.add(receipt_row)
-            session.flush()
-        except IntegrityError as exc:
-            # Race-condition fallback: another process inserted the same
-            # image_path between our pre-check and our insert. Convert
-            # the SQLAlchemy exception into the domain exception so
-            # callers never need to know about IntegrityError.
-            raise DuplicateReceiptError(
-                f"Receipt for image '{receipt.image_path}' already exists."
-            ) from exc
+        receipt_row = Receipt(**receipt.model_dump())
+        session.add(receipt_row)
+        session.flush()
 
         logger.info(
             f"Receipt saved \u2014 id={receipt_row.id}, "
-            f"store={receipt_row.store}, date={receipt_row.date}"
+            f"store={receipt_row.store}, purchased_at={receipt_row.purchased_at}"
         )
 
         # ----------------------------------------------------------------
@@ -282,7 +280,7 @@ def save_receipt_with_items(
             # validators run here, catching any item-level inconsistency.
             purchase = PurchaseCreate(
                 receipt_id=receipt_row.id,
-                date=receipt.date,
+                purchased_at=receipt.purchased_at,
                 store=receipt.store,
                 raw_name=item.raw_name,
                 total_price=item.total_price,

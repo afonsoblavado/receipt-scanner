@@ -28,7 +28,7 @@ STORE DETECTION:
 
 import logging
 from pathlib import Path
-from datetime import date
+from datetime import datetime
 
 from ocr.vision_client import extract_text_from_image, OCRError, OcrResult
 from ocr.pdf_extractor import extract_text_from_pdf, PdfExtractionError
@@ -105,20 +105,20 @@ class ProcessingResult:
                          success.
         store:           Store identifier string (e.g. 'continente') if
                          detected, else None.
-        receipt_date:    Date parsed from the receipt, if available.
+        purchased_at:    Datetime parsed from the receipt, if available.
         skipped:         True when the user explicitly aborted the receipt
                          during the interactive review step. Distinct from
                          both success=True and a genuine pipeline failure so
                          the summary can display them with their own symbol
                          (◉) and counter.
-        duplicate:       True when the receipt was not saved because an
-                         identical image_path already exists in the database.
-                         Distinct from both success=True (nothing was saved)
-                         and a genuine failure (nothing went wrong — the data
-                         is already there).  The summary displays these with
-                         the ⟳ symbol and counts them separately so an
-                         accidental re-run of --batch is not misread as a
-                         batch of errors.
+        duplicate:       True when the receipt was not saved because the
+                         same (store, purchased_at) already exists in
+                         the database. Distinct from both success=True
+                         (nothing was saved) and a genuine failure (nothing
+                         went wrong — the data is already there). The summary
+                         displays these with the ⟳ symbol and counts them
+                         separately so an accidental re-run of --batch is
+                         not misread as a batch of errors.
 
                          WHY NOT JUST success=False:
                              A duplicate is not a failure. The pipeline ran
@@ -140,7 +140,7 @@ class ProcessingResult:
     purchases_saved: int = 0
     error: Optional[str] = None
     store: Optional[str] = None
-    receipt_date: Optional[date] = None
+    purchased_at: Optional[datetime] = None
     skipped: bool = False
     duplicate: bool = False
     ocr_text: Optional[str] = None
@@ -168,7 +168,7 @@ class ParsedReceipt:
     Fields:
         image_path:    Path to the receipt image file.
         store:         Store identifier string (e.g. 'continente').
-        receipt_date:  Purchase date parsed from the receipt.
+        purchased_at:  Purchase datetime parsed from the receipt.
         receipt_create: Validated ReceiptCreate ready for the DB insert.
         items:         List of ParsedItem objects produced by the parser.
         receipt_total: Grand total extracted from the receipt via
@@ -177,7 +177,7 @@ class ParsedReceipt:
     """
     image_path: Path
     store: str
-    receipt_date: date
+    purchased_at: datetime
     receipt_create: ReceiptCreate
     items: list[ParsedItem]
     receipt_total: Optional[float] = None
@@ -456,14 +456,14 @@ def parse_receipt(
     #             verify or correct the date before confirming the DB write.
     # ------------------------------------------------------------------
     try:
-        receipt_date = parser.parse_date()
+        purchased_at = parser.parse_datetime()
     except ValueError:
-        receipt_date = date.today()
+        purchased_at = datetime.now().replace(second=0, microsecond=0)
         logger.warning(
-            "[%s] No date found in receipt text — falling back to today (%s). "
+            "[%s] No datetime found in receipt text — falling back to now (%s). "
             "Verify the date in the review step before saving.",
             parser.store,
-            receipt_date,
+            purchased_at,
         )
 
     # ------------------------------------------------------------------
@@ -476,7 +476,7 @@ def parse_receipt(
             image_path=image_path,
             success=False,
             store=parser.store,
-            receipt_date=receipt_date,
+            purchased_at=purchased_at,
             error=f"Item parsing failed unexpectedly: {exc}",
             ocr_text=ocr_result.text,
         )
@@ -486,7 +486,7 @@ def parse_receipt(
             image_path=image_path,
             success=False,
             store=parser.store,
-            receipt_date=receipt_date,
+            purchased_at=purchased_at,
             error="Parser returned zero items. Check OCR output and parser logic.",
             ocr_text=ocr_result.text,
         )
@@ -521,7 +521,7 @@ def parse_receipt(
     # ------------------------------------------------------------------
     receipt_create = ReceiptCreate(
         store=parser.store,
-        date=receipt_date,
+        purchased_at=purchased_at,
         ocr_text=ocr_result.text,
         image_path=image_path.resolve().as_posix(),
     )
@@ -529,7 +529,7 @@ def parse_receipt(
     return ParsedReceipt(
         image_path=image_path,
         store=parser.store,
-        receipt_date=receipt_date,
+        purchased_at=purchased_at,
         receipt_create=receipt_create,
         items=purchases,
         receipt_total=receipt_total,
@@ -585,7 +585,7 @@ def commit_receipt(parsed: "ParsedReceipt") -> ProcessingResult:
             success=False,
             duplicate=True,
             store=parsed.store,
-            receipt_date=parsed.receipt_date,
+            purchased_at=parsed.purchased_at,
             error=str(exc),
         )
     except Exception as exc:
@@ -593,13 +593,13 @@ def commit_receipt(parsed: "ParsedReceipt") -> ProcessingResult:
             image_path=parsed.image_path,
             success=False,
             store=parsed.store,
-            receipt_date=parsed.receipt_date,
+            purchased_at=parsed.purchased_at,
             error=f"Database save failed: {exc}",
         )
 
     logger.info(
         "Saved %d purchase(s) from %s receipt dated %s (receipt_id=%d).",
-        count, parsed.store, parsed.receipt_date, receipt_id,
+        count, parsed.store, parsed.purchased_at, receipt_id,
     )
 
     return ProcessingResult(
@@ -607,7 +607,7 @@ def commit_receipt(parsed: "ParsedReceipt") -> ProcessingResult:
         success=True,
         purchases_saved=count,
         store=parsed.store,
-        receipt_date=parsed.receipt_date,
+        purchased_at=parsed.purchased_at,
     )
 
 

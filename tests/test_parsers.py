@@ -37,7 +37,7 @@ Fixture texts live in tests/fixtures/ as .txt files so that:
   TestPingoDoceParser      — date + all item patterns (pingo_doce_parser.py)
 """
 
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 import pytest
@@ -72,8 +72,8 @@ class _MinimalParser(BaseParser):
     def parse_items(self) -> list[ParsedItem]:
         return []
 
-    def parse_date(self) -> date:
-        raise NotImplementedError("_MinimalParser.parse_date is not implemented")
+    def parse_datetime(self) -> datetime:
+        raise NotImplementedError("_MinimalParser.parse_datetime is not implemented")
 
     def parse_total(self) -> None:
         # No total line exists in synthetic test text; returning None is the
@@ -380,23 +380,23 @@ class TestContinenteParser:
 
     # ── Date extraction ───────────────────────────────────────────────────────
 
-    def test_parse_date_returns_correct_date(self, continente_parser):
+    def test_parse_datetime_returns_correct_datetime(self, continente_parser):
         """
-        Date is on the invoice line:
+        Datetime is on the invoice line:
         'Nro:FS AAI303/101892 26/03/2026 19:39'
-        Expected: 26 March 2026.
+        Expected: 26 March 2026 at 19:39.
         """
-        assert continente_parser.parse_date() == date(2026, 3, 26)
+        assert continente_parser.parse_datetime() == datetime(2026, 3, 26, 19, 39)
 
-    def test_parse_date_raises_value_error_when_no_date_found(self):
+    def test_parse_datetime_raises_value_error_when_no_date_found(self):
         """
-        If no DD/MM/YYYY pattern exists in the receipt text, parse_date()
+        If no date/datetime pattern exists in the receipt text, parse_datetime()
         must raise ValueError so processor.py can handle it as a named
         failure mode rather than silently storing a wrong date.
         """
         parser = ContinenteParser("CONTINENTE\nSEM DATA AQUI\nTOTAL A PAGAR")
         with pytest.raises(ValueError):
-            parser.parse_date()
+            parser.parse_datetime()
 
     # ── Item count ────────────────────────────────────────────────────────────
 
@@ -606,34 +606,44 @@ class TestPingoDoceParser:
 
     # ── Date extraction ───────────────────────────────────────────────────────
 
-    def test_parse_date_returns_correct_date(self, pingo_doce_parser):
+    def test_parse_datetime_returns_correct_datetime(self, pingo_doce_parser):
         """
-        Date is on the store header line:
+        Datetime is on the store header line:
         'C. Social: 33.808.115 EUR / Registo Produtor: 28/03/2026 20:12'
-        Expected: 28 March 2026.
+        Expected: 28 March 2026 at 20:12.
         """
-        assert pingo_doce_parser.parse_date() == date(2026, 3, 28)
+        assert pingo_doce_parser.parse_datetime() == datetime(2026, 3, 28, 20, 12)
 
-    def test_parse_date_iso_format(self):
+    def test_parse_datetime_iso_format_with_time(self):
         """
-        Vision's coordinate reconstruction sometimes produces dates in
-        YYYY-MM-DD (ISO) format rather than DD/MM/YYYY.  Both must be accepted.
+        ISO format YYYY-MM-DD HH:MM produced by Vision coordinate reconstruction.
+        Both date and time must be captured.
         """
         parser = PingoDoceParser(
-            "Pingo Doce\nC. Social: 33.808.115 EUR 2026-03-22 20:12\n"
+            "Pingo Doce\nC. Social: 33.808.115 EUR 2026-03-22 14:05\n"
             "Artigos\nE PRODUTO 1,00\nResumo"
         )
-        assert parser.parse_date() == date(2026, 3, 22)
+        assert parser.parse_datetime() == datetime(2026, 3, 22, 14, 5)
 
-    def test_parse_date_raises_value_error_when_no_date_found(self):
+    def test_parse_datetime_iso_format_date_only(self):
         """
-        If no date pattern (DD/MM/YYYY or YYYY-MM-DD) is found, parse_date()
+        ISO format YYYY-MM-DD with no time component — should default to 00:00.
+        """
+        parser = PingoDoceParser(
+            "Pingo Doce\nC. Social: 33.808.115 EUR 2026-03-22\n"
+            "Artigos\nE PRODUTO 1,00\nResumo"
+        )
+        assert parser.parse_datetime() == datetime(2026, 3, 22, 0, 0)
+
+    def test_parse_datetime_raises_value_error_when_no_date_found(self):
+        """
+        If no date pattern (DD/MM/YYYY or YYYY-MM-DD) is found, parse_datetime()
         must raise ValueError so the caller handles it as a named failure,
         not a silent wrong date.
         """
         parser = PingoDoceParser("Pingo Doce\nArtigos\nE PRODUTO 1,00\nResumo")
         with pytest.raises(ValueError):
-            parser.parse_date()
+            parser.parse_datetime()
 
     # ── Item count ────────────────────────────────────────────────────────────
 

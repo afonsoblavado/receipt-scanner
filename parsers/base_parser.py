@@ -18,7 +18,7 @@ WHAT BELONGS HERE vs IN SUBCLASSES:
 import re
 import logging
 from abc import ABC, abstractmethod
-from datetime import date
+from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Optional
 
@@ -78,6 +78,26 @@ class BaseParser(ABC):
         r"^(?P<qty_or_weight>[\d,\.]+)\s+[Xx]\s+(?P<unit_price>[\d,\.]+)$"
     )
 
+    # Matches datetime patterns found on Portuguese supermarket receipts.
+    # Supports four variants:
+    #   DD/MM/YYYY HH:MM[:SS]  — Continente and Pingo Doce POS receipts
+    #   YYYY-MM-DD HH:MM[:SS]  — ISO format produced by Vision coordinate reconstruction
+    #   DD/MM/YYYY             — date only; time will default to 00:00
+    #   YYYY-MM-DD             — date only; time will default to 00:00
+    # Named groups allow _parse_datetime_from_lines() to select the correct
+    # strptime format without a second regex pass.
+    _RE_DATETIME = re.compile(
+        r"\b"
+        r"(?:"
+        r"(?P<dmy>\d{2}/\d{2}/\d{4})"
+        r"(?:\s+(?P<dmy_time>\d{2}:\d{2}(?::\d{2})?))?"
+        r"|"
+        r"(?P<iso>\d{4}-\d{2}-\d{2})"
+        r"(?:\s+(?P<iso_time>\d{2}:\d{2}(?::\d{2})?))?"
+        r")"
+        r"\b"
+    )
+
     def __init__(self, ocr_text: str):
         """
         Args:
@@ -91,6 +111,40 @@ class BaseParser(ABC):
     # ------------------------------------------------------------------
     # Abstract methods — subclasses MUST implement these.
     # ------------------------------------------------------------------
+
+    def _parse_datetime_from_lines(self) -> datetime | None:
+        """
+        Scan all OCR lines and return the first datetime found.
+
+        Handles four input patterns:
+            DD/MM/YYYY HH:MM[:SS]   — Portuguese POS receipts (Continente, Pingo Doce)
+            YYYY-MM-DD HH:MM[:SS]   — ISO format sometimes produced by Vision reconstruction
+            DD/MM/YYYY              — date only; time set to 00:00
+            YYYY-MM-DD              — date only; time set to 00:00
+
+        When a time component is present, only HH:MM is used (seconds are
+        discarded to keep minute-level granularity as the uniqueness target).
+        Storing seconds would provide no additional duplicate-detection benefit
+        for the current use case and would increase the OCR extraction failure
+        rate (three fields instead of two).
+
+        Returns:
+            datetime object, or None if no recognisable pattern is found.
+        """
+        for line in self.lines:
+            m = self._RE_DATETIME.search(line)
+            if m:
+                if m.group("dmy"):
+                    date_part = datetime.strptime(m.group("dmy"), "%d/%m/%Y")
+                else:
+                    date_part = datetime.strptime(m.group("iso"), "%Y-%m-%d")
+                time_str = m.group("dmy_time") or m.group("iso_time")
+                if time_str:
+                    hh, mm = int(time_str[:2]), int(time_str[3:5])
+                    return date_part.replace(hour=hh, minute=mm, second=0, microsecond=0)
+                else:
+                    return date_part.replace(hour=0, minute=0, second=0, microsecond=0)
+        return None
 
     @abstractmethod
     def parse_items(self) -> list[ParsedItem]:
@@ -117,16 +171,18 @@ class BaseParser(ABC):
         pass
 
     @abstractmethod
-    def parse_date(self) -> date:
+    def parse_datetime(self) -> datetime:
         """
-        Extract the purchase date from the receipt text.
+        Extract the purchase datetime from the receipt text.
 
         Returns:
-            A datetime.date object.
+            A datetime.datetime object. Time at minute precision (seconds
+            always 0). Receipts with no time field return midnight (00:00).
 
         Raises:
-            ValueError: If no recognisable date pattern is found.
-                        Caller should catch this and decide whether to abort or fall back to today's date.
+            ValueError: If no recognisable datetime pattern is found.
+                        Caller should catch this and decide whether to abort
+                        or fall back to datetime.now().
         """
         pass
 

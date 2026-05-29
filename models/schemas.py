@@ -71,7 +71,7 @@ Read models inherit from their Create counterpart (validation rules are defined 
                the main analysis table (no joins needed).
 """
 
-from datetime import date, datetime
+from datetime import datetime
 from pydantic import BaseModel, field_validator
 
 
@@ -164,8 +164,8 @@ class ReceiptCreate(BaseModel):
 
     Fields
     ------
-    store      : supermarket name (mandatory)
-    date       : purchase date extracted from the receipt (mandatory)
+    store            : supermarket name (mandatory)
+    purchased_at     : purchase datetime extracted from the receipt (mandatory)
     ocr_text   : fully-processed OCR string produced by the pipeline:
                    1. Deskew (ocr/deskew.py)            — corrects tilt/rotation
                    2. Google Cloud Vision API            — word bounding boxes
@@ -177,7 +177,7 @@ class ReceiptCreate(BaseModel):
     """
 
     store: str
-    date: date
+    purchased_at: datetime
     ocr_text: str | None = None
     image_path: str
 
@@ -320,7 +320,7 @@ class PurchaseCreate(BaseModel):
     Fields
     ------
     receipt_id       : foreign key to the receipts table
-    date             : purchase date (copied from receipt)
+    purchased_at     : purchase datetime (copied from receipt)
     store            : supermarket name
     raw_name         : exactly as it appears on the receipt
     pretty_name      : looked up from products table at save time (nullable)
@@ -332,7 +332,7 @@ class PurchaseCreate(BaseModel):
     """
 
     receipt_id: int
-    date: date
+    purchased_at: datetime
     store: str
     raw_name: str
     pretty_name: str | None = None

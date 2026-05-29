@@ -113,7 +113,7 @@ def display_receipt_table(parsed: "ParsedReceipt") -> None:
     store_label = parsed.store.upper().replace("_", " ")
     header_text = (
         f"[bold]{store_label}[/bold]"
-        f"  ·  {parsed.receipt_date}"
+        f"  ·  {parsed.purchased_at.strftime('%Y-%m-%d %H:%M')}"
         f"  ·  [dim]{parsed.image_path.name}[/dim]"
     )
     _console.print()

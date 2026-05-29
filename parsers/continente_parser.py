@@ -50,7 +50,7 @@ DATE FORMAT:
 
 import re
 import logging
-from datetime import date, datetime
+from datetime import datetime
 from typing import Optional
 
 from parsers.base_parser import BaseParser
@@ -126,9 +126,6 @@ class ContinenteParser(BaseParser):
         re.IGNORECASE,
     )
 
-    # Date pattern: DD/MM/YYYY anywhere on a line.
-    _RE_DATE = re.compile(r"\b(\d{2}/\d{2}/\d{4})\b")
-
     # Lines to skip unconditionally inside the items section.
     # Note: DESCONTO DIRETO and POUPANCA are no longer skipped here; both are
     # consumed as discount look-aheads immediately after the item that precedes
@@ -184,30 +181,31 @@ class ContinenteParser(BaseParser):
     # Public interface (required by BaseParser ABC)
     # ------------------------------------------------------------------
 
-    def parse_date(self) -> date:
+    def parse_datetime(self) -> datetime:
         """
-        Extract the purchase date from the Continente receipt text.
+        Extract the purchase datetime from the Continente receipt text.
 
-        The date appears on the invoice number line in the header:
-            "Nro:FS AAI002/923055 15/03/2026 22:45 | NIF:PT263291847"
-        We scan all lines for the first DD/MM/YYYY occurrence because the
-        position of this line can shift slightly between receipt layouts.
+        The datetime appears on the invoice number line in the header:
+            "Nro:FS AAI303/101892 26/03/2026 19:39"
+            "Nro:FR AAB897/110208 10/05/2026 18:49"  (online Fatura Recibo)
+        Both POS receipts and online Fatura Recibo invoices use DD/MM/YYYY HH:MM.
+
+        Delegates to BaseParser._parse_datetime_from_lines() which handles
+        all known format variants (DD/MM/YYYY, YYYY-MM-DD, with/without time).
 
         Returns:
-            A datetime.date object representing the purchase date.
+            A datetime object at minute precision (seconds = 0).
 
         Raises:
-            ValueError: If no DD/MM/YYYY pattern is found anywhere in the text.
+            ValueError: If no datetime pattern is found anywhere in the text.
         """
-        for line in self.lines:
-            m = self._RE_DATE.search(line)
-            if m:
-                return datetime.strptime(m.group(1), "%d/%m/%Y").date()
-
-        raise ValueError(
-            f"[{self.store}] No date found in receipt text. "
-            "Expected a DD/MM/YYYY pattern on the 'Nro:FS ...' invoice line."
-        )
+        result = self._parse_datetime_from_lines()
+        if result is None:
+            raise ValueError(
+                f"[{self.store}] No datetime found in receipt text. "
+                "Expected a DD/MM/YYYY HH:MM pattern on the 'Nro:FS ...' invoice line."
+            )
+        return result
 
     def parse_total(self) -> Optional[float]:
         """

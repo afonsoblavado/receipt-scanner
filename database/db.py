@@ -84,10 +84,10 @@ This is the entire point of using SQLAlchemy, it abstracts the database engine b
 """
 
 
-from datetime import datetime, date, timezone
+from datetime import datetime, timezone
 from sqlalchemy import (
     create_engine,
-    String, Text, Float, Integer, Date, DateTime,
+    String, Text, Float, Integer, DateTime,
     ForeignKey, UniqueConstraint
 )
 from sqlalchemy.orm import (
@@ -148,19 +148,13 @@ class Receipt(Base):
     One row per scanned receipt image.
     Stores raw OCR text and image path — never queried for analysis.
     Used to reprocess receipts if the parser is improved later.
-
-    The (image_path) UNIQUE constraint guards against accidentally processing
-    the same receipt twice. Without it, a re-run would silently double every
-    purchase row and corrupt downstream spending analytics. The constraint
-    surfaces duplicates as an IntegrityError that the repository converts
-    into a clean DuplicateReceiptError for the caller.
     """
 
     __tablename__ = "receipts"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     store: Mapped[str] = mapped_column(String, nullable=False)
-    date: Mapped[date] = mapped_column(Date, nullable=False)
+    purchased_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     # Full OCR text after the complete processing pipeline:
     #
     #   1. Image read from disk as raw bytes.
@@ -201,9 +195,6 @@ class Receipt(Base):
         cascade="all, delete-orphan",
     )
 
-    __table_args__ = (
-        UniqueConstraint("image_path", name="uq_receipt_image_path"),
-    )
 
 
 class Product(Base):
@@ -277,7 +268,7 @@ class Purchase(Base):
         nullable=False,
     )
 
-    date: Mapped[date] = mapped_column(Date, nullable=False)
+    purchased_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     store: Mapped[str] = mapped_column(String, nullable=False)
     raw_name: Mapped[str] = mapped_column(String, nullable=False)
     pretty_name: Mapped[str | None] = mapped_column(String, nullable=True)
