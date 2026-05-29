@@ -529,7 +529,7 @@ Three ORM models: `Receipt`, `Product`, `Purchase`.
 
 - **`Receipt`:** `cascade="all, delete-orphan"` on purchases relationship. `ocr_text: Mapped[str | None]` (nullable — see DB schema section for migration note). No UNIQUE constraint on `image_path` — see `database/repository.py` for the reasoning.
 - **`Product`:** `UniqueConstraint("raw_name", "store")`.
-- **`Purchase`:** `ForeignKey("receipts.id", ondelete="CASCADE")`. Relationship back to `Receipt`. `discount: Mapped[float]` — `NOT NULL DEFAULT 0.0`; added 2026-05 (migration: `ALTER TABLE purchases ADD COLUMN discount REAL NOT NULL DEFAULT 0.0;`).
+- **`Purchase`:** `ForeignKey("receipts.id", ondelete="CASCADE")`. Relationship back to `Receipt`. `discount: Mapped[float]` — `NOT NULL DEFAULT 0.0`.
 
 **`init_db()`:** creates all tables if they do not exist; safe to call on every startup.
 
