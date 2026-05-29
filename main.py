@@ -379,25 +379,45 @@ def _print_processing_summary(results: list[ProcessingResult]) -> None:
     """
     Print a detailed per-file summary to the terminal after processing.
 
-    Format:
-        ─────────────────────────────────────────
-        PROCESSING SUMMARY — 5 image(s)
-        ─────────────────────────────────────────
-        ✓ continente_001.jpg   continente   2025-03-10   12 items
-        ✓ continente_002.jpg   continente   2025-03-14    8 items
-        ✗ blurry_scan.jpg      OCR failed: No text detected in image
-        ✓ pingo_doce_001.jpg   pingo_doce   2025-03-15    9 items
-        ✗ unknown_store.jpg    Could not identify store from receipt
-        ─────────────────────────────────────────
-        Total: 4 processed, 3 succeeded, 1 failed, 29 purchases saved.
+    Each result is rendered on one line with a status symbol:
+        ✓  — saved to the database successfully.
+        ⟳  — already in the database; nothing was changed. Not an error.
+        ◉  — user chose to skip during the interactive review step.
+        ✗  — genuine pipeline failure (OCR error, parse error, DB error).
+
+    WHY FOUR SYMBOLS INSTEAD OF TWO (success / failure):
+        A duplicate and a user skip are both non-error, non-success outcomes.
+        Rendering them as ✗ would misrepresent the batch result to the user
+        and \u2014 more importantly \u2014 to any programmatic consumer of this output
+        (scripts, future API clients) that scans for error indicators.
+        Each distinct outcome gets its own symbol and its own totals counter.
+
+    Example output:
+        ───────────────────────────────────────────────────────
+          PROCESSING SUMMARY — 5 image(s)
+        ───────────────────────────────────────────────────────
+          ✓  continente_001.jpg             continente    2026-03-10    12 items
+          ✓  continente_002.jpg             continente    2026-03-14     8 items
+          ✗  blurry_scan.jpg                OCR failed: No text detected in image
+          ⟳  pingo_doce_old.jpg             pingo_doce    2026-01-05    already in database
+          ◉  continente_003.jpg             continente    skipped during review
+        ───────────────────────────────────────────────────────
+          Total: 5 processed — 2 saved, 1 already in database, 1 skipped, 1 failed, 20 purchases saved.
+        ───────────────────────────────────────────────────────
 
     Args:
         results: List of ProcessingResult objects from handle_processing().
     """
     total = len(results)
-    succeeded = [r for r in results if r.success]
-    skipped   = [r for r in results if r.skipped]
-    failed    = [r for r in results if not r.success and not r.skipped]
+
+    # Partition results into four mutually exclusive buckets.
+    # Order of checks matters: duplicate and skipped are tested before the
+    # generic failure check so they are never accidentally counted as failed.
+    succeeded  = [r for r in results if r.success]
+    duplicates = [r for r in results if r.duplicate]
+    skipped    = [r for r in results if r.skipped]
+    failed     = [r for r in results if not r.success and not r.skipped and not r.duplicate]
+
     total_purchases = sum(r.purchases_saved for r in succeeded)
 
     divider = "─" * 55
@@ -414,16 +434,28 @@ def _print_processing_summary(results: list[ProcessingResult]) -> None:
                 f"{str(r.receipt_date):<12}  "
                 f"{r.purchases_saved} items"
             )
+        elif r.duplicate:
+            # Show store and date so the user can confirm which previous entry
+            # this file corresponds to without opening the database.
+            store_str = r.store or ""
+            date_str  = str(r.receipt_date) if r.receipt_date else ""
+            print(
+                f"  \u27f3  {filename:<30}  "
+                f"{store_str:<12}  "
+                f"{date_str:<12}  "
+                "already in database"
+            )
         elif r.skipped:
             store_str = r.store or ""
-            print(f"  ◉  {filename:<30}  {store_str:<12}  skipped during review")
+            print(f"  \u25c9  {filename:<30}  {store_str:<12}  skipped during review")
         else:
-            print(f"  ✗  {filename:<30}  {r.error}")
+            print(f"  \u2717  {filename:<30}  {r.error}")
 
     print(divider)
     print(
-        f"  Total: {total} processed — "
+        f"  Total: {total} processed \u2014 "
         f"{len(succeeded)} saved, "
+        f"{len(duplicates)} already in database, "
         f"{len(skipped)} skipped, "
         f"{len(failed)} failed, "
         f"{total_purchases} purchases saved."

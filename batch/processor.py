@@ -82,19 +82,58 @@ from typing import Optional
 class ProcessingResult:
     """
     Holds the outcome of processing a single receipt image.
-    One of these is returned by process_receipt() for every image, whether it succeeded or failed.
+    One of these is returned by process_receipt() for every image, whether
+    it succeeded or not — including non-error outcomes such as user skips
+    and duplicate receipts.
+
+    WHY A FLAT DATACLASS INSTEAD OF A STATUS ENUM:
+        In V2 this type will become a FastAPI response body serialised to
+        JSON.  At that point, replacing the bool flags with a proper
+        ProcessingStatus enum (SAVED / SKIPPED / DUPLICATE / FAILED) is
+        the right call.  For now, the bool-flag pattern is consistent with
+        the rest of this codebase (Pydantic validators, ORM flags) and
+        avoids a breaking change before V2 sets the API contract.
 
     Attributes:
-        image_path:     The image that was processed.
-        success:        True if the full pipeline completed without error.
-        purchases_saved: Number of purchase rows written to the database. 0 on failure.
-        error:          Human-readable error message if success is False. None on success.
-        store:          Store identifier string if detected, else None.
-        receipt_date:   Date parsed from the receipt, if available.
-        skipped:        True when the user aborted the receipt during the
-                        interactive review step. Distinct from success=False
-                        caused by a genuine pipeline failure so the summary
-                        can display skipped receipts separately.
+        image_path:      The image that was processed.
+        success:         True if the full pipeline completed and the receipt
+                         was saved to the database.
+        purchases_saved: Number of purchase rows written. 0 on any non-success
+                         outcome.
+        error:           Human-readable message when success=False and the
+                         outcome is not a user skip or a duplicate. None on
+                         success.
+        store:           Store identifier string (e.g. 'continente') if
+                         detected, else None.
+        receipt_date:    Date parsed from the receipt, if available.
+        skipped:         True when the user explicitly aborted the receipt
+                         during the interactive review step. Distinct from
+                         both success=True and a genuine pipeline failure so
+                         the summary can display them with their own symbol
+                         (◉) and counter.
+        duplicate:       True when the receipt was not saved because an
+                         identical image_path already exists in the database.
+                         Distinct from both success=True (nothing was saved)
+                         and a genuine failure (nothing went wrong — the data
+                         is already there).  The summary displays these with
+                         the ⟳ symbol and counts them separately so an
+                         accidental re-run of --batch is not misread as a
+                         batch of errors.
+
+                         WHY NOT JUST success=False:
+                             A duplicate is not a failure. The pipeline ran
+                             correctly; the receipt is already in the DB.
+                             Conflating it with OCR errors and parse failures
+                             misleads any caller — the CLI summary today, and
+                             a V2 API consumer tomorrow — that checks results
+                             programmatically to decide whether action is
+                             needed.
+        ocr_text:        The extracted OCR string, populated on all failure
+                         paths that occur after OCR has already succeeded
+                         (store not detected, date parse failure, item parse
+                         failure, zero items). Lets callers inspect the raw
+                         text when diagnosing mid-pipeline errors without
+                         re-running OCR.
     """
     image_path: Path
     success: bool
@@ -103,6 +142,7 @@ class ProcessingResult:
     store: Optional[str] = None
     receipt_date: Optional[date] = None
     skipped: bool = False
+    duplicate: bool = False
     ocr_text: Optional[str] = None
 
 
@@ -532,12 +572,21 @@ def commit_receipt(parsed: "ParsedReceipt") -> ProcessingResult:
     try:
         receipt_id, count = save_receipt_with_items(parsed.receipt_create, parsed.items)
     except DuplicateReceiptError as exc:
+        # A duplicate is not an error — it means the receipt was already
+        # processed and saved on a previous run.  Log at INFO (not WARNING)
+        # because nothing went wrong, and return a result that the summary
+        # can display distinctly from genuine pipeline failures.
+        logger.info(
+            "Receipt already in database — skipping: %s",
+            parsed.image_path.name,
+        )
         return ProcessingResult(
             image_path=parsed.image_path,
             success=False,
+            duplicate=True,
             store=parsed.store,
             receipt_date=parsed.receipt_date,
-            error=f"Duplicate receipt: {exc}",
+            error=str(exc),
         )
     except Exception as exc:
         return ProcessingResult(

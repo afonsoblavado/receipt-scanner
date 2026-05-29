@@ -881,7 +881,13 @@ Returns `True` if review should be bypassed. When `True`, `review_receipt()` log
 
 **`STORE_IDENTIFIERS: dict[str, type[BaseParser]]`** — maps OCR header strings to parser classes. Currently: `"CONTINENTE"` → `ContinenteParser`, `"PINGO DOCE"` → `PingoDoceParser`. Adding a new store: one entry here + one new parser class; nothing else changes (open/closed principle).
 
-**`ProcessingResult`** — `@dataclass`. Fields: `image_path`, `success`, `purchases_saved`, `error`, `store`, `receipt_date`, `skipped`, `ocr_text`. `skipped=True` when the user aborted during the interactive review step — distinct from `success=False` caused by a genuine pipeline failure, so the CLI summary can display them separately with a different symbol (`◎`). `ocr_text: Optional[str] = None` — populated on all failure paths that occur **after** OCR has already succeeded (store not detected, date parse failure, item parse failure, zero items), so callers can inspect the extracted text when diagnosing mid-pipeline errors.
+**`ProcessingResult`** — `@dataclass`. Fields: `image_path`, `success`, `purchases_saved`, `error`, `store`, `receipt_date`, `skipped`, `duplicate`, `ocr_text`.
+
+- `skipped=True` — user aborted during the interactive review step. Distinct from `success=False` (genuine pipeline failure). Summary symbol: `◉`.
+- `duplicate=True` — receipt was not saved because an identical `image_path` already exists in the database. Not an error; the data is already there. Distinct from both `success=True` and a genuine failure so the summary does not misrepresent accidental re-runs as batch errors. Summary symbol: `⟳`.
+- `ocr_text: Optional[str] = None` — populated on all failure paths that occur **after** OCR has already succeeded (store not detected, date parse failure, item parse failure, zero items), so callers can inspect the extracted text when diagnosing mid-pipeline errors.
+
+**WHY BOOL FLAGS INSTEAD OF A STATUS ENUM:** In V2 `ProcessingResult` becomes a FastAPI response body. At that point, replacing the bool flags with a `ProcessingStatus` enum (`SAVED / SKIPPED / DUPLICATE / FAILED`) is the right move. For now, the bool-flag pattern is consistent with the existing codebase and avoids a breaking change before V2 sets the API contract.
 
 **`ParsedReceipt`** — `@dataclass`. Intermediate container produced by `parse_receipt()` and consumed by the review step and `commit_receipt()`. Fields: `image_path`, `store`, `receipt_date`, `receipt_create`, `items`, `receipt_total`. Computed properties:
 - `computed_total` — `round(sum(item.total_price for item in items), 2)`. Sum of gross/shelf prices (pre-discount). Useful for full-price analytics; NOT suitable for comparing against the receipt's `TOTAL A PAGAR` because that is post-discount.
@@ -903,7 +909,10 @@ Returns `True` if review should be bypassed. When `True`, `review_receipt()` log
 
 Returns `(ParsedReceipt, None)` on success or `(None, ProcessingResult(success=False))` on failure.
 
-**`commit_receipt(parsed: ParsedReceipt) → ProcessingResult`** — second half of the pipeline. Calls `save_receipt_with_items()` in a single atomic transaction. Never raises. Returns `ProcessingResult(success=True)` with `purchases_saved` count, or `ProcessingResult(success=False)` with error message.
+**`commit_receipt(parsed: ParsedReceipt) → ProcessingResult`** — second half of the pipeline. Calls `save_receipt_with_items()` in a single atomic transaction. Never raises. Returns:
+- `ProcessingResult(success=True)` with `purchases_saved` count on success.
+- `ProcessingResult(success=False, duplicate=True)` when the receipt's `image_path` already exists in the database (logged at INFO, not WARNING — not an error).
+- `ProcessingResult(success=False)` with `error` message on any other DB failure.
 
 **`process_receipt(image_path) → ProcessingResult`** — thin backward-compatible wrapper: calls `parse_receipt()` then `commit_receipt()` with no review step. Kept so external callers and tests that import this function do not need to change.
 
@@ -924,7 +933,7 @@ Imports: `init_db`, `get_all_purchases`, `propagate_product_enrichment`, `parse_
 
 **`handle_export()`**, **`handle_enrich()`** — unchanged. `handle_export()` writes a timestamped CSV to `data/exports/`. `handle_enrich()` calls `propagate_product_enrichment()` and prints the updated count.
 
-**`_print_processing_summary(results)`** — terminal summary table. Per-file status symbols: `✓` (saved), `◎` (skipped during review), `✗` (pipeline failure). Totals line: `N processed — N saved, N skipped, N failed, N purchases saved`.
+**`_print_processing_summary(results)`** — terminal summary table. Per-file status symbols: `✓` (saved), `⟳` (already in database — not an error), `◉` (skipped during review), `✗` (genuine pipeline failure). All four counters always appear in the totals line: `N processed — N saved, N already in database, N skipped, N failed, N purchases saved`.
 
 **`main()`** — `setup_logging()` → `init_db()` → parse args → route to handler. `--export` and `--enrich` are standalone (return early). Processing inputs merged from both positional args and `--batch`; `args.no_review` forwarded to `handle_processing()`.
 
